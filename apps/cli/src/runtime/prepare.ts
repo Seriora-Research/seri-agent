@@ -19,20 +19,26 @@ import { loadTrajectoryConfig, loadVerifyConfig, type VerifyConfig } from "../co
 import { getConfigDir, getTrajectoriesDir } from "../config/paths";
 import { messageOf } from "../errors";
 import {
-  classifyToolCall as allowAllClassifier,
   type AutoModeOnBlock,
+  classifyToolCall as allowAllClassifier,
   type ToolCallClassifier,
 } from "../gate/classifier";
 import type { Consent } from "../gate/fsBoundary";
 import type { PathDenial, PermissionMode } from "../gate/gate";
 import { type HooksLoad, loadHookRegistry } from "../hooks/registry";
+import { type CompactionHold, OPEN_COMPACTION_HOLD } from "../loop/compactionHold";
 import {
   closeMcpClients,
   createMcpClients,
   createSessionDial,
   type McpClients,
 } from "../mcp/client";
-import { grantFingerprint, loadMcpRegistry } from "../mcp/registry";
+import {
+  grantFingerprint,
+  loadMcpRegistry,
+  pendingMcpNames,
+  pendingMcpNotice,
+} from "../mcp/registry";
 import {
   isMcpToolName,
   type McpEntry,
@@ -45,7 +51,7 @@ import { listPending } from "../memory/pending";
 import { type LoadedMemory, loadMemory } from "../memory/store";
 import { effectiveTools, loadAutoModeOnBlock, loadDenials, loadGrants } from "../permissions/store";
 import { fetchAccountPlan } from "../provider/accountStatus";
-import { getModelCatalog } from "../provider/catalog";
+import { snapshotModelCatalog } from "../provider/catalog";
 import { DEFAULT_PROVIDER, resolveDefaultModel } from "../provider/defaults";
 import { configuredProviders, PROVIDER_DISPLAY_NAMES } from "../provider/keys";
 import { dispatchModel } from "../provider/model";
@@ -63,8 +69,9 @@ import {
   saveSession,
 } from "../session/session";
 import { listPendingSkills } from "../skills/pending";
-import { loadSkillRegistry, type SkillRegistry } from "../skills/registry";
+import { loadSkillRegistry, type SkillRegistry, warnOnNameCollisions } from "../skills/registry";
 import { type AgentRegistry, loadAgentRegistry } from "../subagents/registry";
+import type { ToolSpawnEnv } from "../tools/toolSpawnEnv";
 import { buildRunManifest, collectContextFiles } from "../trajectory/manifest";
 import { createTrajectoryWriter, type TrajectoryWriter } from "../trajectory/writer";
 import { destroyTuiRenderer } from "../tui/runtime/renderer";
@@ -87,7 +94,7 @@ export async function resolveModelRoute(
   const requestedProvider =
     requested.provider ?? resolveDefaultModel(configDir).provider ?? DEFAULT_PROVIDER;
   const [catalog, plan] = await Promise.all([
-    getModelCatalog(undefined, warnSink, configDir),
+    snapshotModelCatalog(undefined, warnSink, configDir),
     fetchAccountPlan(configDir),
   ]);
   const route = resolveRoute(
@@ -226,6 +233,16 @@ export function createSessionTrajectory(
 
 export type RunStart = "idle" | "task" | "resume";
 
+export const WELCOME_SPLASH_FOR_START = {
+  idle: true,
+  resume: true,
+  task: false,
+} as const satisfies Record<RunStart, boolean>;
+
+export function wantsWelcomeSplash(start: RunStart): boolean {
+  return WELCOME_SPLASH_FOR_START[start];
+}
+
 export function runStart(ctx: RunContext): RunStart {
   if (ctx.taskText.length > 0) return "task";
   return ctx.resuming ? "resume" : "idle";
@@ -240,6 +257,7 @@ export type PreparedRun = {
   model: LanguageModel;
   permissionMode: PermissionMode;
   outsideConsent?: { current: Consent };
+  compactionHold?: { current: CompactionHold };
   worktree: string;
   allowedTools: readonly string[];
   autoModeOnBlock?: AutoModeOnBlock;
@@ -302,38 +320,29 @@ export function buildCheckpointedTools(opts: {
   worktree: string;
   sessionId: string;
   cwd: string;
+  env: ToolSpawnEnv;
   verifyConfig: VerifyConfig;
   onWarning: (message: string) => void;
   onCheckpoint?: (entry: { op: "snapshot"; tool: string; toolCallId: string }) => void;
 }): { checkpointer: Checkpointer; tools: ToolSet } {
   const live = createCheckpointer(opts);
-  const checkpointer = Object.assign(
-    (context: Parameters<Checkpointer>[0]) => {
-      live(context);
+  const checkpointer: Checkpointer = {
+    onBeforeMutation: (context) => {
+      live.onBeforeMutation(context);
       opts.onCheckpoint?.({ op: "snapshot", tool: context.tool, toolCallId: context.toolCallId });
     },
-    { onAfterMutation: live.onAfterMutation, invalidate: live.invalidate },
-  );
+    onAfterMutation: live.onAfterMutation,
+    invalidate: live.invalidate,
+  };
   const tools = withVerification(
-    withCheckpoints(createToolDefinitions(opts.cwd), checkpointer, checkpointer.onAfterMutation),
-    opts.verifyConfig,
+    withCheckpoints(
+      createToolDefinitions(opts.cwd, opts.env),
+      checkpointer.onBeforeMutation,
+      checkpointer.onAfterMutation,
+    ),
+    { ...opts.verifyConfig, env: opts.env },
   );
   return { checkpointer, tools };
-}
-
-/** Skills and agents load separately, so a shared name is warned here; `/name` dispatches the agent. */
-export function warnOnNameCollisions(
-  skills: SkillRegistry,
-  agents: AgentRegistry,
-  onWarning: (message: string) => void,
-): void {
-  for (const name of skills.keys()) {
-    if (agents.has(name)) {
-      onWarning(
-        `"${name}" names both an agent and a skill; /${name} runs the agent. The skill is still reachable through the skill tool.`,
-      );
-    }
-  }
 }
 
 function filterMcpGrants(
@@ -361,13 +370,14 @@ function filterMcpGrants(
   return result;
 }
 
-export function bindSession(
+export async function bindSession(
   prepared: PreparedRun,
   session: RunSession,
   configDir: string,
   permissionsDir: string,
+  env: ToolSpawnEnv,
   onWarning: (message: string) => void,
-): ArchivistState {
+): Promise<ArchivistState> {
   const trajectory = createSessionTrajectory(session, configDir, onWarning, prepared.database, {
     contextFiles: () =>
       collectContextFiles({
@@ -383,6 +393,7 @@ export function bindSession(
     worktree: prepared.worktree,
     sessionId: session.id,
     cwd: session.cwd,
+    env,
     verifyConfig: prepared.verifyConfig,
     onWarning,
     onCheckpoint: (entry) => trajectory.recordCheckpoint(entry),
@@ -401,8 +412,13 @@ export function bindSession(
     onWarning,
   });
   warnOnNameCollisions(prepared.skills, prepared.agents, onWarning);
-  closeMcpClients(prepared.mcpClients, onWarning);
-  prepared.mcp = loadMcpRegistry({ worktree: prepared.worktree, configDir, onWarning });
+  await closeMcpClients(prepared.mcpClients, onWarning);
+  prepared.mcp = loadMcpRegistry({
+    worktree: prepared.worktree,
+    configDir,
+    env,
+    onWarning,
+  });
   prepared.mcpClients = createMcpClients(createSessionDial(configDir));
   const grants = loadGrants(permissionsDir, prepared.worktree, onWarning);
   prepared.allowedTools = filterMcpGrants(effectiveTools(grants), prepared.mcp, onWarning);
@@ -527,8 +543,13 @@ export async function prepareSession(
     const mcp = loadMcpRegistry({
       worktree,
       configDir,
+      env: ctx.env,
       onWarning: (msg) => printWarning(msg, warnSink),
     });
+    const mcpPending = pendingMcpNotice(pendingMcpNames(mcp));
+    if (mcpPending !== undefined) {
+      printWarning(mcpPending, warnSink);
+    }
     const mcpClients = createMcpClients(createSessionDial(configDir));
 
     const grants = loadGrants(ctx.permissionsDir, worktree, (msg) => printWarning(msg, warnSink));
@@ -571,6 +592,7 @@ export async function prepareSession(
       worktree,
       sessionId: session.id,
       cwd: session.cwd,
+      env: ctx.env,
       verifyConfig,
       onWarning: (msg) => printWarning(msg, warnSink),
       onCheckpoint: (entry) => trajectory.recordCheckpoint(entry),
@@ -594,6 +616,7 @@ export async function prepareSession(
       model,
       permissionMode,
       outsideConsent: { current: skipPermissions ? "allowed-this-run" : "unasked" },
+      compactionHold: { current: OPEN_COMPACTION_HOLD },
       worktree,
       allowedTools,
       pathDenials,

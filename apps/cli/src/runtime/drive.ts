@@ -2,22 +2,33 @@ import { randomUUID } from "node:crypto";
 import { findCatalogEntry, type ModelProvider } from "@seri/model-catalog";
 import type { LanguageModel, LanguageModelUsage, ModelMessage } from "ai";
 import { buildVolatileTier, joinTiers } from "../agents/systemPrompt";
+import { ASK_USER_OVERLAY } from "../ask-user/prompt";
+import { withAskUser } from "../ask-user/tool";
+import type { AskUserPresenter } from "../ask-user/types";
+import { effectiveHostedPlan, hostedPlanUsable } from "../auth/seriIgnore";
 import { appendBarrier } from "../checkpoint/checkpoint";
 import type { CliDeps, PreparedRun, RunContext } from "../cli";
 import { printGrantPersisted, printWarning, type RunUsage } from "../cli/output";
 import {
   BLOCK_READS_OUTSIDE_WORKING_DIRECTORIES_KEY,
   configValue,
+  loadCompactionThreshold,
   loadConfig,
   loadMemoryConfig,
   standingDenyReadsOutside,
 } from "../config/config";
 import { loadContainmentExpected } from "../containment/escape";
-import { loadSamplingConfig } from "../provider/sampling";
 import { messageOf } from "../errors";
 import type { PermissionMode } from "../gate/gate";
 import { createHookRunner } from "../hooks/gate";
-import { type ApprovalPrompt, type LoopEvent, runLoop as runLoopReal } from "../loop/loop";
+import { OPEN_COMPACTION_HOLD } from "../loop/compactionHold";
+import {
+  type ApprovalPrompt,
+  DEFAULT_COMPACTION_THRESHOLD,
+  type LoopEvent,
+  runLoop as runLoopReal,
+} from "../loop/loop";
+import { armTimeLimit, type MaxDuration, stopReasonOf } from "../loop/timeLimit";
 import { grantFingerprint } from "../mcp/registry";
 import { mcpCallSubject, withMcp } from "../mcp/tool";
 import {
@@ -29,29 +40,26 @@ import {
   runArchivist,
 } from "../memory/archivist";
 import { rememberGrant } from "../permissions/store";
-import type { CostReport } from "../provider/cost";
-import { effectiveHostedPlan, hostedPlanUsable } from "../auth/seriIgnore";
-import { configuredProviders } from "../provider/keys";
-import { dispatchModel } from "../provider/model";
-import { resolveReasoningEffort } from "../provider/reasoning";
-import { subscribedProviders } from "../provider/subscriptions";
-import { DISPATCH_TOOL_NAME } from "../provider/tools";
-import { createRuleInjector } from "../rules/match";
-import type { SessionState } from "../session/session";
-import { onSignalCancel } from "../signals";
-import { withSkills } from "../skills/tool";
-import { ASK_USER_OVERLAY } from "../ask-user/prompt";
-import { withAskUser } from "../ask-user/tool";
-import type { AskUserPresenter } from "../ask-user/types";
-import { withTodo } from "../todo/tool";
-import { PLAN_MODE_OVERLAY } from "../plan/prompt";
 import {
   isSubmittedPlan,
   type PlanAnswers,
   type PlanQuestion,
   type SubmittedPlan,
 } from "../plan/mode";
+import { PLAN_MODE_OVERLAY } from "../plan/prompt";
 import { SUBMIT_PLAN_TOOL_NAME, stripWriteTools, withPlanTools } from "../plan/tools";
+import type { CostReport } from "../provider/cost";
+import { configuredProviders } from "../provider/keys";
+import { dispatchModel } from "../provider/model";
+import { resolveReasoningEffort } from "../provider/reasoning";
+import { loadSamplingConfig } from "../provider/sampling";
+import { subscribedProviders } from "../provider/subscriptions";
+import { DISPATCH_TOOL_NAME } from "../provider/tools";
+import { createRuleInjector } from "../rules/match";
+import type { SessionState } from "../session/session";
+import { onSignalCancel } from "../signals";
+import { refreshPreparedSkills } from "../skills/refresh";
+import { withSkills } from "../skills/tool";
 import { type ChildEventPayload, dispatchDirect, withSubagents } from "../subagents/dispatch";
 import type { AgentSpec } from "../subagents/registry";
 import {
@@ -64,6 +72,7 @@ import {
   roleConstructionWarning,
   type TaskRouteRequest,
 } from "../subagents/routes";
+import { withTodo } from "../todo/tool";
 
 type DoneReason = Extract<LoopEvent, { type: "done" }>["reason"];
 
@@ -123,6 +132,8 @@ export type DriveLoopOptions = {
   composeAskUser?: boolean;
   askOutsideFs?: boolean;
   onArchivist?: (report: ArchivistReport) => void;
+  refreshSkills?: boolean;
+  maxDuration?: MaxDuration;
 };
 
 export function exitCodeFromDriveResult(result: DriveLoopResult): 0 | 1 {
@@ -164,12 +175,17 @@ export async function driveLoop(
   const config = loadConfig(ctx.configDir);
   const reasoningEffort = resolveReasoningEffort(session, config);
   const samplingConfig = loadSamplingConfig(ctx.configDir);
+  const compactionThreshold =
+    loadCompactionThreshold(ctx.configDir) ?? DEFAULT_COMPACTION_THRESHOLD;
   const standingDeny = standingDenyReadsOutside(
     configValue(BLOCK_READS_OUTSIDE_WORKING_DIRECTORIES_KEY, config),
   );
   const askOutsideFs = driveOpts.askOutsideFs !== false;
   if (prepared.outsideConsent === undefined) {
     prepared.outsideConsent = { current: "unasked" };
+  }
+  if (prepared.compactionHold === undefined) {
+    prepared.compactionHold = { current: OPEN_COMPACTION_HOLD };
   }
   prepared.trajectory.setStepCeiling(maxTurns ?? 500);
 
@@ -190,6 +206,9 @@ export async function driveLoop(
   let doneReason: DoneReason | undefined;
   const usage: RunUsage = { inputTokens: undefined, outputTokens: undefined };
   let cost: CostReport | undefined;
+  if (driveOpts.refreshSkills !== false) {
+    refreshPreparedSkills(prepared, ctx.configDir, printWarning);
+  }
   const system = joinTiers(
     session.systemPrompt,
     buildVolatileTier(route.model, route.provider, catalogEntry?.displayName, memory, {
@@ -209,6 +228,7 @@ export async function driveLoop(
     provider: ModelProvider;
     modelId: string;
     contextWindowSize: number | undefined;
+    maxOutputTokens: number | undefined;
     reasoningEffort: string | undefined;
     inherited: boolean;
     credential: typeof route.credential;
@@ -259,13 +279,15 @@ export async function driveLoop(
       }
     }
     const actual = realizedRoute(intended, route, constructed);
+    const overlayEntry = actual.inherited
+      ? catalogEntry
+      : findCatalogEntry(catalog, actual.model, actual.provider);
     const overlay: RoleOverlay = {
       model: actual.inherited ? model : childModel,
       provider: actual.provider,
       modelId: actual.model,
-      contextWindowSize: actual.inherited
-        ? catalogEntry?.contextWindow
-        : findCatalogEntry(catalog, actual.model, actual.provider)?.contextWindow,
+      contextWindowSize: overlayEntry?.contextWindow,
+      maxOutputTokens: overlayEntry?.maxOutputTokens,
       reasoningEffort: effortForChild(
         { provider: route.provider, modelId: route.model, reasoningEffort },
         { provider: actual.provider, modelId: actual.model },
@@ -281,6 +303,7 @@ export async function driveLoop(
     registry: prepared.hooks.registry,
     cwd: session.cwd,
     signal: controller.signal,
+    env: ctx.env,
   });
   const containmentEscapeExpected = loadContainmentExpected(config);
   const subagentRuntime = {
@@ -293,6 +316,8 @@ export async function driveLoop(
     seed: samplingConfig.seed,
     catalog,
     contextWindowSize: catalogEntry?.contextWindow,
+    compactionThreshold,
+    maxOutputTokens: catalogEntry?.maxOutputTokens,
     system,
     agents: prepared.agents,
     permissionMode: getPermissionMode,
@@ -301,6 +326,7 @@ export async function driveLoop(
     checkpointer,
     reasoningEffort,
     cwd: worktree,
+    env: ctx.env,
     blockReadsOutsideWorkingDirectories: standingDeny,
     outsideConsent: prepared.outsideConsent,
     onBeforeTool: hookRunner?.onBeforeTool,
@@ -346,9 +372,6 @@ export async function driveLoop(
   ): Promise<ArchivistReport | undefined> {
     const overlay = overlayFor("archivist");
     return enqueueArchivist(archivistState, async () => {
-      if (archivistState.messageCursor > archivistState.messages.length) {
-        archivistState.messageCursor = 0;
-      }
       if (
         trigger === "near-compaction" &&
         archivistState.messageCursor >= archivistState.messages.length
@@ -363,6 +386,7 @@ export async function driveLoop(
         route: { model: overlay.modelId, provider: overlay.provider },
         catalog,
         contextWindow: overlay.contextWindowSize ?? catalogEntry?.contextWindow,
+        maxOutputTokens: overlay.maxOutputTokens ?? catalogEntry?.maxOutputTokens,
         signal,
         onWarning: printWarning,
         reasoningEffort: overlay.reasoningEffort,
@@ -400,12 +424,22 @@ export async function driveLoop(
       rewindTo: session.messages.length,
       signal: controller.signal,
     });
-    directSummary = `[dispatched to the "${direct.agent.name}" subagent]\n\n${result.results[0].summary}`;
+    const row = result.results[0];
+    directSummary = `[dispatched to the "${direct.agent.name}" subagent]\n\n${row.summary}`;
     yield { type: "tool-result", name: DISPATCH_TOOL_NAME, result };
     yield { type: "messages-updated", messages: [...session.messages, ...rows] };
-    yield { type: "done", reason: controller.signal.aborted ? "aborted" : "no-tool-call" };
+    if (controller.signal.aborted || row.status === "cancelled") {
+      yield { type: "done", reason: stopReasonOf(controller.signal) };
+      return;
+    }
+    if (row.status === "failed") {
+      yield { type: "error", error: row.summary };
+      return;
+    }
+    yield { type: "done", reason: "no-tool-call" };
   }
 
+  const disarmTimeLimit = armTimeLimit(controller, driveOpts.maxDuration);
   try {
     for await (const event of driveOpts.directDispatch !== undefined
       ? directDispatchEvents(driveOpts.directDispatch)
@@ -413,6 +447,7 @@ export async function driveLoop(
           model,
           tools,
           messages: session.messages,
+          compact: session.compact,
           get permissionMode() {
             return getPermissionMode();
           },
@@ -427,6 +462,7 @@ export async function driveLoop(
           blockReadsOutsideWorkingDirectories: standingDeny,
           askOutsideFs,
           outsideConsent: prepared.outsideConsent,
+          compactionHold: prepared.compactionHold,
           system: parentSystem,
           onToolPhaseEnd: createRuleInjector({
             rules: prepared.rules,
@@ -444,6 +480,8 @@ export async function driveLoop(
           credential: route.credential,
           catalog,
           contextWindowSize: catalogEntry?.contextWindow,
+          compactionThreshold,
+          maxOutputTokens: catalogEntry?.maxOutputTokens,
           reasoningEffort,
           temperature: samplingConfig.temperature,
           seed: samplingConfig.seed,
@@ -460,7 +498,11 @@ export async function driveLoop(
       observeArchivistEvent(archivistState, event);
       prepared.trajectory.recordLoopEvent(event);
       if (event.type === "messages-updated") {
-        persist({ ...session, messages: event.messages });
+        persist({
+          ...session,
+          messages: event.messages,
+          ...(event.compact !== undefined ? { compact: event.compact } : {}),
+        });
         onEvent(event);
         continue;
       }
@@ -522,6 +564,7 @@ export async function driveLoop(
     }
   } finally {
     unregisterCancel();
+    disarmTimeLimit();
   }
 
   return {
@@ -533,6 +576,6 @@ export async function driveLoop(
     archivist,
     directSummary,
     ranAnyTurn: true,
-    submittedPlan,
+    submittedPlan: doneReason === "plan-submitted" ? submittedPlan : undefined,
   };
 }

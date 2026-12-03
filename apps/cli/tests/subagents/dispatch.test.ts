@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,15 +7,18 @@ import type { LanguageModelUsage, ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import type { LoopEvent, runLoop } from "../../src/loop/loop";
 import { runLoop as realRunLoop } from "../../src/loop/loop";
+import { armTimeLimit, parseMaxDuration, stopReasonOf } from "../../src/loop/timeLimit";
 import { DISPATCH_TOOL_NAME } from "../../src/provider/tools";
 import {
   type ChildEventPayload,
   createDispatchTool,
   type DispatchResult,
+  type DispatchRuntime,
   dispatchDescription,
   dispatchDirect,
   dispatchSchema,
   runSubagent,
+  type SubagentResult,
   type SubagentRuntime,
 } from "../../src/subagents/dispatch";
 import {
@@ -25,6 +28,8 @@ import {
   builtinRegistry,
   composeAddendum,
 } from "../../src/subagents/registry";
+import { ToolSpawnEnv } from "../../src/tools/toolSpawnEnv";
+import { initialTuiState, tuiReducer } from "../../src/tui/state/reducer";
 import { collect, streamResult, textOnlyChunks, toolCallChunks } from "../loop/fixtures";
 import { fakeChildLoop } from "./fakeChildLoop";
 
@@ -35,7 +40,7 @@ function dispatchOpts(
   messages: ModelMessage[] = [],
   abortSignal?: AbortSignal,
 ) {
-  return { toolCallId, messages, context: {}, abortSignal };
+  return { toolCallId, messages, context: { rewindTo: messages.length - 1 }, abortSignal };
 }
 
 function agentSpec(name: string): AgentSpec {
@@ -44,8 +49,28 @@ function agentSpec(name: string): AgentSpec {
   return spec;
 }
 
+function succeededRow(row: SubagentResult): Extract<SubagentResult, { status: "succeeded" }> {
+  expect(row.status).toBe("succeeded");
+  if (row.status !== "succeeded") throw new Error("expected succeeded");
+  return row;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function signalPastItsTimeLimit(): AbortSignal {
+  const limit = parseMaxDuration(1);
+  if (typeof limit === "object") throw new Error(limit.error);
+  jest.useFakeTimers();
+  try {
+    const controller = new AbortController();
+    armTimeLimit(controller, limit);
+    jest.advanceTimersByTime(1_000);
+    return controller.signal;
+  } finally {
+    jest.useRealTimers();
+  }
 }
 
 function makeBarrier(): { promise: Promise<void>; resolve: () => void } {
@@ -77,8 +102,8 @@ function usageEvent(inputTokens?: number, outputTokens?: number): LoopEvent {
 
 function makeRuntime(
   fake: (opts: RunLoopOpts) => AsyncGenerator<LoopEvent>,
-  overrides: Partial<SubagentRuntime & { system: string; agents: AgentRegistry }> = {},
-): SubagentRuntime & { system: string; agents: AgentRegistry } {
+  overrides: Partial<DispatchRuntime & { agents: AgentRegistry }> = {},
+): DispatchRuntime & { agents: AgentRegistry } {
   const catalog: ModelCatalog = { fetchedAt: "", entries: [] };
   return {
     runLoop: fake as unknown as typeof runLoop,
@@ -92,6 +117,7 @@ function makeRuntime(
     allowedTools: [],
     pathDenials: [],
     reasoningEffort: undefined,
+    env: ToolSpawnEnv.inherited,
     ...overrides,
   };
 }
@@ -166,7 +192,7 @@ describe("dispatch_subagents", () => {
     const events = await collect(
       realRunLoop({
         model,
-        tools: agentToolSet(agentSpec("explore")),
+        tools: agentToolSet(agentSpec("explore"), ToolSpawnEnv.inherited),
         messages: [{ role: "user", content: "go" }],
         permissionMode: "auto",
       }),
@@ -267,7 +293,7 @@ describe("dispatch_subagents", () => {
     }));
     const forwarded: ChildEventPayload[] = [];
     await runSubagent({
-      tools: agentToolSet(agentSpec("explore")),
+      tools: agentToolSet(agentSpec("explore"), ToolSpawnEnv.inherited),
       system: "irrelevant",
       messages: [{ role: "user", content: "go" }],
       runtime: makeRuntime(fake, {
@@ -303,7 +329,7 @@ describe("dispatch_subagents", () => {
     expect(calls).toHaveLength(3);
     expect(result.results).toHaveLength(4);
     expect(result.results[3].summary).toContain("3-task limit");
-    expect(result.results[3].doneReason).toBeUndefined();
+    expect(result.results[3].status).toBe("not-run");
 
     const childIds = [...new Set(forwarded.map((p) => p.childId))].sort();
     expect(childIds).toEqual(["t1:0", "t1:1", "t1:2"]);
@@ -582,7 +608,7 @@ describe("dispatch_subagents", () => {
     };
 
     const result = await runSubagent({
-      tools: agentToolSet(withMutators().get("writer")!),
+      tools: agentToolSet(withMutators().get("writer")!, ToolSpawnEnv.inherited),
       system: "irrelevant",
       messages: [{ role: "user", content: "go" }],
       runtime,
@@ -646,7 +672,7 @@ describe("dispatch_subagents", () => {
         reasoningEffort: undefined,
       };
       await runSubagent({
-        tools: agentToolSet(agentSpec("explore"), undefined, app),
+        tools: agentToolSet(agentSpec("explore"), ToolSpawnEnv.inherited, undefined, app),
         system: "irrelevant",
         messages: [{ role: "user", content: "go" }],
         runtime,
@@ -685,7 +711,7 @@ describe("dispatch_subagents", () => {
     expect(result.results[4].summary).toContain("3-task limit");
 
     expect(result.results[3].usage).toEqual({});
-    expect(result.results[3].doneReason).toBeUndefined();
+    expect(result.results[3].status).toBe("not-run");
   });
 
   test("each child's opts match the runtime it was built from", async () => {
@@ -700,6 +726,8 @@ describe("dispatch_subagents", () => {
         modelId: "some/model",
         catalog,
         contextWindowSize: 12345,
+        compactionThreshold: 0.8,
+        maxOutputTokens: 67890,
         permissionMode: () => liveMode,
         allowedTools: ["write_file"],
         system: "PARENT SYSTEM TIERS",
@@ -720,6 +748,8 @@ describe("dispatch_subagents", () => {
     expect(opts.modelId).toBe("some/model");
     expect(opts.catalog).toBe(catalog);
     expect(opts.contextWindowSize).toBe(12345);
+    expect(opts.compactionThreshold).toBe(0.8);
+    expect(opts.maxOutputTokens).toBe(67890);
     expect(opts.system?.startsWith("PARENT SYSTEM TIERS")).toBe(true);
     expect(opts.system).toContain('"tester" subagent');
     expect(opts.reasoningEffort).toBe("medium");
@@ -780,6 +810,7 @@ describe("dispatch_subagents", () => {
             provider: "anthropic",
             modelId: "claude-sonnet-5",
             contextWindowSize: 200_000,
+            maxOutputTokens: 32_000,
             reasoningEffort: undefined,
             inherited: false,
           };
@@ -795,11 +826,13 @@ describe("dispatch_subagents", () => {
     expect(calls[0].opts.modelId).toBe("claude-sonnet-5");
     expect(calls[0].opts.model).toBe(childModel);
     expect(calls[0].opts.contextWindowSize).toBe(200_000);
+    expect(calls[0].opts.maxOutputTokens).toBe(32_000);
 
     expect(calls[0].opts.reasoningEffort).toBeUndefined();
-    expect(result.results[0].model).toBe("claude-sonnet-5");
-    expect(result.results[0].provider).toBe("anthropic");
-    expect(result.results[0].inherited).toBe(false);
+    const row = succeededRow(result.results[0]);
+    expect(row.model).toBe("claude-sonnet-5");
+    expect(row.provider).toBe("anthropic");
+    expect(row.inherited).toBe(false);
   });
 
   test("same-pair resolveRole still forwards parent reasoningEffort", async () => {
@@ -849,11 +882,11 @@ describe("dispatch_subagents", () => {
       dispatchOpts("t1"),
     )) as DispatchResult;
 
-    expect(result.results[3].doneReason).toBeUndefined();
-    expect(result.results[3].model).toBeUndefined();
-    expect(result.results[3].provider).toBeUndefined();
-    expect(result.results[3].inherited).toBeUndefined();
-    expect(result.results[0].model).toBe("claude-sonnet-5");
+    expect(result.results[3].status).toBe("not-run");
+    expect(result.results[3]).not.toHaveProperty("model");
+    expect(result.results[3]).not.toHaveProperty("provider");
+    expect(result.results[3]).not.toHaveProperty("inherited");
+    expect(succeededRow(result.results[0]).model).toBe("claude-sonnet-5");
   });
 
   test("child-started carries the actual pair when not inherited", async () => {
@@ -927,7 +960,7 @@ describe("dispatch_subagents", () => {
     });
     expect(calls[0].opts.modelId).toBe("claude-sonnet-5");
     expect(calls[0].opts.reasoningEffort).toBe("high");
-    expect(result.results[0].inherited).toBe(false);
+    expect(succeededRow(result.results[0]).inherited).toBe(false);
   });
 
   test("two tasks with the same role and different models get two overlays", async () => {
@@ -959,7 +992,10 @@ describe("dispatch_subagents", () => {
     expect(ids).toContain("claude-sonnet-5");
     expect(ids).toContain("gpt-5");
     expect(calls.find((c) => c.opts.modelId === "gpt-5")?.opts.reasoningEffort).toBe("high");
-    expect(result.results.map((r) => r.model)).toEqual(["claude-sonnet-5", "gpt-5"]);
+    expect(result.results.map((row) => succeededRow(row).model)).toEqual([
+      "claude-sonnet-5",
+      "gpt-5",
+    ]);
   });
 
   test("overflow rows omit model/provider/inherited even when the overflow task named a pair", async () => {
@@ -995,11 +1031,11 @@ describe("dispatch_subagents", () => {
       dispatchOpts("t1"),
     )) as DispatchResult;
 
-    expect(result.results[3].doneReason).toBeUndefined();
-    expect(result.results[3].model).toBeUndefined();
-    expect(result.results[3].provider).toBeUndefined();
-    expect(result.results[3].inherited).toBeUndefined();
-    expect(result.results[3].effort).toBeUndefined();
+    expect(result.results[3].status).toBe("not-run");
+    expect(result.results[3]).not.toHaveProperty("model");
+    expect(result.results[3]).not.toHaveProperty("provider");
+    expect(result.results[3]).not.toHaveProperty("inherited");
+    expect(result.results[3]).not.toHaveProperty("effort");
   });
 
   test("a hostile explore calling write_file/edit/bash/powershell/dispatch_subagents gets Unknown tool and writes nothing", async () => {
@@ -1028,7 +1064,7 @@ describe("dispatch_subagents", () => {
     const events = await collect(
       realRunLoop({
         model,
-        tools: agentToolSet(agentSpec("explore")),
+        tools: agentToolSet(agentSpec("explore"), ToolSpawnEnv.inherited),
         messages: [{ role: "user", content: "go" }],
         permissionMode: "auto",
       }),
@@ -1052,7 +1088,7 @@ describe("dispatch_subagents", () => {
     const dispatchTool = createDispatchTool(
       makeRuntime(fake, {
         agents: withMutators(),
-        checkpointer: (context) => snapshots.push(context),
+        checkpointer: { onBeforeMutation: (context) => snapshots.push(context) },
       }),
     );
 
@@ -1065,7 +1101,9 @@ describe("dispatch_subagents", () => {
     ]);
 
     const dispatchTool2 = createDispatchTool(
-      makeRuntime(fake, { checkpointer: (context) => snapshots.push(context) }),
+      makeRuntime(fake, {
+        checkpointer: { onBeforeMutation: (context) => snapshots.push(context) },
+      }),
     );
     await dispatchTool2.execute(
       { tasks: [{ role: "explore", goal: "read" }] },
@@ -1082,7 +1120,7 @@ describe("dispatch_subagents", () => {
     const dispatchTool = createDispatchTool(
       makeRuntime(fake, {
         agents: withMutators(),
-        checkpointer: (context) => snapshots.push(context),
+        checkpointer: { onBeforeMutation: (context) => snapshots.push(context) },
       }),
     );
 
@@ -1199,7 +1237,7 @@ describe("dispatch_subagents with a file-defined agent", () => {
     expect(result.results[1].role).toBe("ghost");
     expect(result.results[1].summary).toContain('no agent named "ghost"');
     expect(result.results[1].usage).toEqual({});
-    expect(result.results[1].doneReason).toBeUndefined();
+    expect(result.results[1].status).toBe("not-run");
   });
 
   test("a custom agent runs with exactly its own ToolSet and its own addendum", async () => {
@@ -1241,7 +1279,7 @@ describe("dispatch_subagents with a file-defined agent", () => {
     const dispatchTool = createDispatchTool(
       makeRuntime(fake, {
         agents: withCustomAgent({ name: "fixer", toolNames: ["read_file", "bash"] }),
-        checkpointer: (context) => snapshots.push(context),
+        checkpointer: { onBeforeMutation: (context) => snapshots.push(context) },
       }),
     );
     await dispatchTool.execute(
@@ -1259,7 +1297,7 @@ describe("dispatch_subagents with a file-defined agent", () => {
     const dispatchTool = createDispatchTool(
       makeRuntime(fake, {
         agents: withCustomAgent({ name: "reviewer" }),
-        checkpointer: (context) => snapshots.push(context),
+        checkpointer: { onBeforeMutation: (context) => snapshots.push(context) },
       }),
     );
     await dispatchTool.execute(
@@ -1330,5 +1368,517 @@ describe("dispatch_subagents with a file-defined agent", () => {
     });
     expect(calls[0].opts.reasoningEffort).toBe("high");
     expect(events[0]?.role).toBe("reviewer");
+  });
+});
+
+describe("per-child dispatch outcomes", () => {
+  const exploreRow = {
+    role: "explore" as const,
+    usage: {},
+    toolCallsMade: 0,
+    model: "test-model",
+    provider: "groq" as const,
+    inherited: true,
+  };
+
+  test("a child model-refusal settles failed with the sentence", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [{ type: "done", reason: "model-refusal", text: "I can't help with that." }],
+    }));
+    const result = (await createDispatchTool(makeRuntime(fake)).execute(
+      { tasks: [{ role: "explore", goal: "do the bad thing" }] },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results).toEqual([
+      {
+        ...exploreRow,
+        id: "t1:0",
+        status: "failed",
+        goal: "do the bad thing",
+        summary: "I can't help with that.",
+      },
+    ]);
+  });
+
+  test("an empty child model-refusal settles failed with the fallback sentence", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [{ type: "done", reason: "model-refusal", text: "" }],
+    }));
+    const result = (await createDispatchTool(makeRuntime(fake)).execute(
+      { tasks: [{ role: "explore", goal: "do the bad thing" }] },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results[0]).toMatchObject({
+      status: "failed",
+      summary: "the model refused",
+    });
+  });
+
+  test("a yielded error on child 0 returns failed, succeeded, succeeded with task ids", async () => {
+    const { fake } = fakeChildLoop((_opts, index) => {
+      if (index === 0) {
+        return { events: [{ type: "error", error: "HTTP 429 rate limited" }] };
+      }
+      return {
+        events: [
+          { type: "text-delta", text: index === 1 ? "summary A" : "summary B" },
+          { type: "done", reason: "no-tool-call" },
+        ],
+        before: () => sleep(20),
+      };
+    });
+
+    const result = (await createDispatchTool(makeRuntime(fake)).execute(
+      {
+        tasks: [
+          { role: "explore", goal: "fail now" },
+          { role: "explore", goal: "finish a" },
+          { role: "explore", goal: "finish b" },
+        ],
+      },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results).toEqual([
+      {
+        ...exploreRow,
+        id: "t1:0",
+        status: "failed",
+        goal: "fail now",
+        summary: "HTTP 429 rate limited",
+      },
+      {
+        ...exploreRow,
+        id: "t1:1",
+        status: "succeeded",
+        doneReason: "no-tool-call",
+        goal: "finish a",
+        summary: "summary A",
+      },
+      {
+        ...exploreRow,
+        id: "t1:2",
+        status: "succeeded",
+        doneReason: "no-tool-call",
+        goal: "finish b",
+        summary: "summary B",
+      },
+    ]);
+    expect(result.totalUsage).toEqual({});
+  });
+
+  test("a thrown error on child 0 returns the same three rows and forwards one child error", async () => {
+    const { fake } = fakeChildLoop((_opts, index) => {
+      if (index === 0) {
+        return {
+          events: [],
+          before: async () => {
+            throw new Error("HTTP 429 crash");
+          },
+        };
+      }
+      return {
+        events: [
+          { type: "text-delta", text: index === 1 ? "summary A" : "summary B" },
+          { type: "done", reason: "no-tool-call" },
+        ],
+        before: () => sleep(20),
+      };
+    });
+    const forwarded: ChildEventPayload[] = [];
+    const result = (await createDispatchTool(
+      makeRuntime(fake, { onChildEvent: (payload) => forwarded.push(payload) }),
+    ).execute(
+      {
+        tasks: [
+          { role: "explore", goal: "fail now" },
+          { role: "explore", goal: "finish a" },
+          { role: "explore", goal: "finish b" },
+        ],
+      },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results.map((row) => [row.id, row.status, row.summary])).toEqual([
+      ["t1:0", "failed", "HTTP 429 crash"],
+      ["t1:1", "succeeded", "summary A"],
+      ["t1:2", "succeeded", "summary B"],
+    ]);
+    const childErrors = forwarded.filter(
+      (payload) => payload.childId === "t1:0" && payload.event.type === "error",
+    );
+    expect(childErrors).toHaveLength(1);
+    expect(childErrors[0]?.event).toEqual({ type: "error", error: "HTTP 429 crash" });
+  });
+
+  test("a throw after a tool-call keeps that child's spent usage on the failed row", async () => {
+    let index = 0;
+    async function* fake(_opts: RunLoopOpts): AsyncGenerator<LoopEvent> {
+      const n = index++;
+      if (n === 0) {
+        yield { type: "tool-call", name: "read_file", args: { path: "a.ts" } };
+        yield usageEvent(100, 50);
+        throw new Error("HTTP 429 crash");
+      }
+      yield { type: "text-delta", text: "summary B" };
+      yield { type: "done", reason: "no-tool-call" };
+    }
+
+    const result = (await createDispatchTool(makeRuntime(fake)).execute(
+      {
+        tasks: [
+          { role: "explore", goal: "fail after work" },
+          { role: "explore", goal: "finish b" },
+        ],
+      },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results.map((row) => [row.id, row.status, row.toolCallsMade, row.usage])).toEqual(
+      [
+        ["t1:0", "failed", 1, { inputTokens: 100, outputTokens: 50, totalTokens: 150 }],
+        ["t1:1", "succeeded", 0, {}],
+      ],
+    );
+    expect(result.totalUsage).toEqual({ inputTokens: 100, outputTokens: 50, totalTokens: 150 });
+  });
+
+  test("a resolveRole throw on child 0 still returns the sibling row", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [
+        { type: "text-delta", text: "summary B" },
+        { type: "done", reason: "no-tool-call" },
+      ],
+    }));
+    let calls = 0;
+    const result = (await createDispatchTool(
+      makeRuntime(fake, {
+        resolveRole: () => {
+          calls += 1;
+          if (calls === 1) throw new Error("bad auth.json");
+          return {
+            model: new MockLanguageModelV4({}),
+            provider: "groq",
+            modelId: "test-model",
+            reasoningEffort: undefined,
+            inherited: true,
+          };
+        },
+      }),
+    ).execute(
+      {
+        tasks: [
+          { role: "explore", goal: "fail now" },
+          { role: "explore", goal: "finish b" },
+        ],
+      },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results.map((row) => [row.id, row.status, row.summary])).toEqual([
+      ["t1:0", "failed", "bad auth.json"],
+      ["t1:1", "succeeded", "summary B"],
+    ]);
+  });
+
+  test("a host onChildEvent throw during the failure emit still keeps sibling rows", async () => {
+    const { fake } = fakeChildLoop((_opts, index) => {
+      if (index === 0) {
+        return {
+          events: [],
+          before: async () => {
+            throw new Error("HTTP 429 crash");
+          },
+        };
+      }
+      return {
+        events: [
+          { type: "text-delta", text: "summary B" },
+          { type: "done", reason: "no-tool-call" },
+        ],
+      };
+    });
+    const result = (await createDispatchTool(
+      makeRuntime(fake, {
+        onChildEvent: (payload) => {
+          if (payload.event.type === "error") throw new Error("host boom");
+        },
+      }),
+    ).execute(
+      {
+        tasks: [
+          { role: "explore", goal: "fail now" },
+          { role: "explore", goal: "finish b" },
+        ],
+      },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results.map((row) => [row.id, row.status, row.summary])).toEqual([
+      ["t1:0", "failed", "HTTP 429 crash"],
+      ["t1:1", "succeeded", "summary B"],
+    ]);
+  });
+
+  test("a child cut off by the parent's time limit is cancelled, not succeeded", async () => {
+    const { fake } = fakeChildLoop((opts) => ({
+      events: [{ type: "done", reason: stopReasonOf(opts.signal) }],
+    }));
+    const result = (await createDispatchTool(makeRuntime(fake)).execute(
+      { tasks: [{ role: "explore", goal: "keep going" }] },
+      dispatchOpts("t1", [], signalPastItsTimeLimit()),
+    )) as DispatchResult;
+
+    expect(result.results[0]).toMatchObject({
+      status: "cancelled",
+      summary: "cancelled before it produced a summary",
+    });
+  });
+
+  test("a child that throws after the time limit reports done timed-out to the roster", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [],
+      before: async () => {
+        throw new Error("HTTP 429 crash");
+      },
+    }));
+    const events: ChildEventPayload["event"][] = [];
+    const result = (await createDispatchTool(
+      makeRuntime(fake, { onChildEvent: (payload) => events.push(payload.event) }),
+    ).execute(
+      { tasks: [{ role: "explore", goal: "stop" }] },
+      dispatchOpts("t1", [], signalPastItsTimeLimit()),
+    )) as DispatchResult;
+
+    expect(result.results[0]?.status).toBe("cancelled");
+    expect(events.at(-1)).toEqual({ type: "done", reason: "timed-out" });
+  });
+
+  test("a throw after the abort signal is cancelled", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [],
+      before: async () => {
+        throw new Error("HTTP 429 crash");
+      },
+    }));
+    const controller = new AbortController();
+    controller.abort();
+    const result = (await createDispatchTool(makeRuntime(fake)).execute(
+      { tasks: [{ role: "explore", goal: "stop" }] },
+      dispatchOpts("t1", [], controller.signal),
+    )) as DispatchResult;
+
+    expect(result.results).toHaveLength(1);
+    expect(result.results[0]).toMatchObject({
+      id: "t1:0",
+      status: "cancelled",
+      summary: "cancelled before it produced a summary",
+      usage: {},
+      toolCallsMade: 0,
+    });
+  });
+
+  test("streamed text then a yielded error uses the error as the summary", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [
+        { type: "text-delta", text: "partial answer" },
+        { type: "error", error: "HTTP 429 rate limited" },
+      ],
+    }));
+    const result = (await createDispatchTool(makeRuntime(fake)).execute(
+      { tasks: [{ role: "explore", goal: "fail after text" }] },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results[0]).toMatchObject({
+      id: "t1:0",
+      status: "failed",
+      summary: "HTTP 429 rate limited",
+    });
+  });
+
+  test("a thrown writer still lets the next writer run", async () => {
+    const { fake, calls } = fakeChildLoop((_opts, index) => {
+      if (index === 0) {
+        return {
+          events: [],
+          before: async () => {
+            throw new Error("writer crashed");
+          },
+        };
+      }
+      return {
+        events: [
+          { type: "text-delta", text: "wrote it" },
+          { type: "done", reason: "no-tool-call" },
+        ],
+      };
+    });
+    const result = (await createDispatchTool(makeRuntime(fake, { agents: withMutators() })).execute(
+      {
+        tasks: [
+          { role: "writer", goal: "first" },
+          { role: "writer", goal: "second" },
+        ],
+      },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(calls).toHaveLength(2);
+    expect(result.results.map((row) => [row.id, row.status, row.summary])).toEqual([
+      ["t1:0", "failed", "writer crashed"],
+      ["t1:1", "succeeded", "wrote it"],
+    ]);
+  });
+
+  test("an unknown role keeps its task index and the next child uses the next id", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [
+        { type: "text-delta", text: "found it" },
+        { type: "done", reason: "no-tool-call" },
+      ],
+    }));
+    const forwarded: ChildEventPayload[] = [];
+    const result = (await createDispatchTool(
+      makeRuntime(fake, { onChildEvent: (payload) => forwarded.push(payload) }),
+    ).execute(
+      {
+        tasks: [
+          { role: "ghost", goal: "haunt" },
+          { role: "explore", goal: "look" },
+        ],
+      },
+      dispatchOpts("t1"),
+    )) as DispatchResult;
+
+    expect(result.results[0]).toEqual({
+      id: "t1:0",
+      status: "not-run",
+      role: "ghost",
+      goal: "haunt",
+      summary: 'not run: no agent named "ghost" is loaded in this session',
+      usage: {},
+      toolCallsMade: 0,
+    });
+    expect(result.results[1]).toMatchObject({
+      id: "t1:1",
+      status: "succeeded",
+      summary: "found it",
+    });
+    expect(forwarded.length).toBeGreaterThan(0);
+    expect(forwarded.every((payload) => payload.childId === "t1:1")).toBe(true);
+  });
+
+  test("dispatchDirect resolves when the child throws", async () => {
+    const { fake } = fakeChildLoop(() => ({
+      events: [],
+      before: async () => {
+        throw new Error("direct crash");
+      },
+    }));
+    const { result } = await dispatchDirect({
+      runtime: makeRuntime(fake),
+      spec: agentSpec("explore"),
+      goal: "go",
+      toolCallId: "t1",
+      rewindTo: 0,
+    });
+
+    expect(result.results).toEqual([
+      {
+        ...exploreRow,
+        id: "t1:0",
+        status: "failed",
+        goal: "go",
+        summary: "direct crash",
+      },
+    ]);
+  });
+
+  test("a thrown child still yields a parent tool-result and clears the roster", async () => {
+    const { fake } = fakeChildLoop((_opts, index) => {
+      if (index === 0) {
+        return {
+          events: [],
+          before: async () => {
+            throw new Error("HTTP 429 crash");
+          },
+        };
+      }
+      return {
+        events: [
+          { type: "text-delta", text: index === 1 ? "summary A" : "summary B" },
+          { type: "done", reason: "no-tool-call" },
+        ],
+      };
+    });
+
+    const tools = { [DISPATCH_TOOL_NAME]: createDispatchTool(makeRuntime(fake)) };
+    const model = new MockLanguageModelV4({
+      doStream: [
+        streamResult(
+          toolCallChunks("parent-call", DISPATCH_TOOL_NAME, {
+            tasks: [
+              { role: "explore", goal: "fail now" },
+              { role: "explore", goal: "finish a" },
+              { role: "explore", goal: "finish b" },
+            ],
+          }),
+        ),
+        streamResult(textOnlyChunks("parent saw the rows")),
+      ],
+    });
+
+    const events = await collect(
+      realRunLoop({
+        model,
+        tools,
+        messages: [{ role: "user", content: "fan out" }],
+        permissionMode: "auto",
+      }),
+    );
+
+    expect(
+      events.some(
+        (event) => event.type === "error" && event.error.includes("threw during execution"),
+      ),
+    ).toBe(false);
+
+    const toolResult = events.find(
+      (event) => event.type === "tool-result" && event.name === DISPATCH_TOOL_NAME,
+    );
+    expect(toolResult?.type).toBe("tool-result");
+    if (toolResult?.type !== "tool-result") throw new Error("missing tool-result");
+    const result = toolResult.result as DispatchResult;
+    expect(result.results.map((row) => [row.id, row.status, row.summary])).toEqual([
+      ["parent-call:0", "failed", "HTTP 429 crash"],
+      ["parent-call:1", "succeeded", "summary A"],
+      ["parent-call:2", "succeeded", "summary B"],
+    ]);
+
+    let state = initialTuiState({
+      id: "s1",
+      cwd: "/repo",
+      systemPrompt: "",
+      permissionMode: "auto",
+      messages: [],
+    });
+    for (const row of result.results) {
+      state = tuiReducer(state, {
+        type: "subagent-child-event",
+        childId: row.id,
+        role: row.role,
+        goal: row.goal,
+        event: { type: "child-started" },
+      });
+    }
+    expect(state.subagents).toHaveLength(3);
+    state = tuiReducer(state, {
+      type: "loop-event",
+      event: { type: "tool-result", name: DISPATCH_TOOL_NAME, result },
+    });
+    expect(state.subagents).toEqual([]);
   });
 });

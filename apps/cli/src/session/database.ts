@@ -2,15 +2,49 @@ import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ModelProvider } from "@seri/model-catalog";
-import { ensureOwnerOnlyDir } from "../atomicWriteFile";
-import { DATABASE_FILENAME } from "../config/paths";
+import { atomicWriteFile, ensureOwnerOnlyDir } from "../atomicWriteFile";
+import { DATABASE_FILENAME, TRAJECTORIES_DIRNAME } from "../config/paths";
 import type { PermissionMode } from "../gate/gate";
+import { type CompactCursor, parseCompactCursor } from "../loop/conversation";
+import { type MaxDuration, parseMaxDuration } from "../loop/timeLimit";
 import type { TrajectoryHeader, TrajectoryRecord } from "../trajectory/schema";
+import { persistBinaryArtifacts, removeSessionArtifacts } from "./artifacts";
+import {
+  encodeBlobJson,
+  encodeMessageJson,
+  encodeRecapJson,
+  encodeSessionMessages,
+  mergeTally,
+  type SecretTally,
+  withheldToolCallIds,
+} from "./redact";
+import { advanceInterval, cadenceAfterFire, consumeSlot } from "./scheduleCadence";
 import type { SessionState } from "./session";
 
-export { DATABASE_FILENAME };
+export { advanceInterval, DATABASE_FILENAME };
 
-const CURRENT_SCHEMA_VERSION = 4;
+export type SecretScan = {
+  records: number;
+  replacements: number;
+  unreadable: number;
+  byKind: SecretTally;
+};
+
+function emptyScan(): SecretScan {
+  return { records: 0, replacements: 0, unreadable: 0, byKind: {} };
+}
+
+function addScan(target: SecretScan, found: SecretTally, changed: boolean): void {
+  if (!changed) return;
+  target.records += 1;
+  for (const [kind, count] of Object.entries(found)) {
+    if (count === undefined || count === 0) continue;
+    target.replacements += count;
+    target.byKind = mergeTally(target.byKind, { [kind]: count });
+  }
+}
+
+const CURRENT_SCHEMA_VERSION = 8;
 const BUSY_TIMEOUT_MS = 5_000;
 
 export function configDirForStore(dir: string, layoutLeaf: "sessions" | "trajectories"): string {
@@ -141,6 +175,36 @@ const MIGRATIONS = [
       END;
     `,
   },
+  {
+    version: 5,
+    sql: `
+      ALTER TABLE sessions ADD COLUMN compact_window_start INTEGER;
+      ALTER TABLE sessions ADD COLUMN compact_recap_json TEXT;
+    `,
+  },
+  {
+    version: 6,
+    sql: `
+      ALTER TABLE schedules ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE schedules ADD COLUMN pause_reason TEXT;
+    `,
+  },
+  {
+    version: 7,
+    sql: `
+      ALTER TABLE turns ADD COLUMN last_seq INTEGER NOT NULL DEFAULT 0;
+      UPDATE turns SET last_seq = COALESCE(
+        (SELECT MAX(seq) FROM daemon_events WHERE turn_id = turns.id),
+        0
+      );
+    `,
+  },
+  {
+    version: 8,
+    sql: `
+      ALTER TABLE schedules ADD COLUMN max_duration_seconds INTEGER;
+    `,
+  },
 ] as const;
 
 type SessionRow = {
@@ -151,8 +215,36 @@ type SessionRow = {
   model: string | null;
   provider: ModelProvider | null;
   reasoning_effort: string | null;
+  compact_window_start: number | null;
+  compact_recap_json: string | null;
   updated_at_ms: number;
 };
+
+function compactFields(compact: CompactCursor | undefined): {
+  windowStart: number | null;
+  recapJson: string | null;
+} {
+  if (compact === undefined || compact.status === "full") {
+    return { windowStart: null, recapJson: null };
+  }
+  return { windowStart: compact.windowStart, recapJson: encodeRecapJson(compact.recap).json };
+}
+
+function compactFromRow(header: SessionRow, archiveLength: number): CompactCursor | undefined {
+  if (header.compact_window_start === null && header.compact_recap_json === null) return undefined;
+  if (archiveLength === 0) return undefined;
+  if (header.compact_window_start === null || header.compact_recap_json === null) {
+    throw new Error(`Session "${header.id}" has a partial compact cursor`);
+  }
+  return parseCompactCursor(
+    {
+      status: "compacted",
+      windowStart: header.compact_window_start,
+      recap: JSON.parse(header.compact_recap_json),
+    },
+    archiveLength,
+  );
+}
 
 type MessageRow = {
   id: number;
@@ -187,6 +279,9 @@ type ScheduleRow = {
   enabled: number;
   running: number;
   created_at: string;
+  consecutive_failures: number;
+  pause_reason: string | null;
+  max_duration_seconds: number | null;
 };
 
 type ScheduleRunRow = {
@@ -209,6 +304,9 @@ export type ScheduleRecord = {
   enabled: boolean;
   running: boolean;
   createdAt: string;
+  consecutiveFailures: number;
+  pauseReason: string | null;
+  maxDurationSeconds: MaxDuration | null;
 };
 
 export type ScheduleRunRecord = {
@@ -222,6 +320,40 @@ export type ScheduleRunRecord = {
   finishedAt: string | null;
 };
 
+const SchedulePhase = { idle: 0, claimed: 1, firing: 2 } as const;
+
+declare const slotAtMsBrand: unique symbol;
+export type SlotAtMs = number & { readonly [slotAtMsBrand]: true };
+
+export type ScheduleSlot = { readonly scheduleId: string; readonly atMs: SlotAtMs };
+
+export type ScheduleClaim = ScheduleRecord & { readonly slot: ScheduleSlot };
+
+const nextRunAtMsAfterBegin = Symbol("nextRunAtMsAfterBegin");
+
+export type ScheduleFiring = {
+  readonly slot: ScheduleSlot;
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly startedAt: string;
+  readonly [nextRunAtMsAfterBegin]: number | null;
+};
+
+export type ScheduleFireOutcome = {
+  status: "complete" | "error" | "timed-out";
+  response: string | null;
+  error: string | null;
+};
+
+function storedMaxDuration(row: ScheduleRow): MaxDuration | null {
+  if (row.max_duration_seconds === null) return null;
+  const parsed = parseMaxDuration(row.max_duration_seconds);
+  if (typeof parsed === "object") {
+    throw new Error(`Schedule "${row.id}" max_duration_seconds ${parsed.error}`);
+  }
+  return parsed;
+}
+
 function scheduleFromRow(row: ScheduleRow): ScheduleRecord {
   return {
     id: row.id,
@@ -230,14 +362,12 @@ function scheduleFromRow(row: ScheduleRow): ScheduleRecord {
     timing: JSON.parse(row.timing_json) as ScheduleRecord["timing"],
     nextRunAtMs: row.next_run_at_ms,
     enabled: row.enabled === 1,
-    running: row.running === 1,
+    running: row.running !== SchedulePhase.idle,
     createdAt: row.created_at,
+    consecutiveFailures: row.consecutive_failures,
+    pauseReason: row.pause_reason,
+    maxDurationSeconds: storedMaxDuration(row),
   };
-}
-
-export function advanceInterval(nextRunAtMs: number, everyMs: number, nowMs: number): number {
-  if (nextRunAtMs > nowMs) return nextRunAtMs;
-  return nextRunAtMs + (Math.floor((nowMs - nextRunAtMs) / everyMs) + 1) * everyMs;
 }
 
 export type LegacySessionImportResult = {
@@ -411,6 +541,19 @@ export class SessionDatabase {
     this.database.transaction(() => this.writeSession(state))();
   }
 
+  scanSecrets(): SecretScan {
+    return this.scanOrScrub(false);
+  }
+
+  scrubSecrets(): SecretScan {
+    const scan = this.database.transaction(() => this.scanOrScrub(true))();
+    if (scan.records > 0) {
+      this.database.exec("VACUUM");
+      this.database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+    return scan;
+  }
+
   loadSession<TMessage = unknown>(id: string): SessionState<TMessage> | undefined {
     const header = this.database
       .query("SELECT * FROM sessions WHERE id = ?")
@@ -419,6 +562,8 @@ export class SessionDatabase {
     const messages = this.database
       .query("SELECT json FROM messages WHERE session_id = ? ORDER BY seq")
       .all(id) as { json: string }[];
+    const parsed = messages.map((message) => JSON.parse(message.json) as TMessage);
+    const compact = compactFromRow(header, parsed.length);
     return {
       id: header.id,
       cwd: header.cwd,
@@ -427,7 +572,8 @@ export class SessionDatabase {
       ...(header.model !== null ? { model: header.model } : {}),
       ...(header.provider !== null ? { provider: header.provider } : {}),
       ...(header.reasoning_effort !== null ? { reasoningEffort: header.reasoning_effort } : {}),
-      messages: messages.map((message) => JSON.parse(message.json) as TMessage),
+      ...(compact !== undefined ? { compact } : {}),
+      messages: parsed,
     };
   }
 
@@ -536,7 +682,9 @@ export class SessionDatabase {
         const insert = this.database.query(
           "INSERT INTO trajectory_records(session_id, seq, json) VALUES (?, ?, ?)",
         );
-        for (const row of parsed.rows) insert.run(parsed.sessionId, row.seq, row.json);
+        for (const row of parsed.rows) {
+          insert.run(parsed.sessionId, row.seq, encodeBlobJson(JSON.parse(row.json)).json);
+        }
         this.recordLegacyImport(path, size, mtimeMs, null);
       })();
     }
@@ -550,7 +698,7 @@ export class SessionDatabase {
     return this.database.transaction(() => {
       this.database
         .query("INSERT OR IGNORE INTO trajectory_records(session_id, seq, json) VALUES (?, 0, ?)")
-        .run(header.sessionId, JSON.stringify(header));
+        .run(header.sessionId, encodeBlobJson(header).json);
       const nextSeq =
         (
           this.database
@@ -560,7 +708,7 @@ export class SessionDatabase {
       const sequenced = { ...record, seq: nextSeq } as TrajectoryRecord;
       this.database
         .query("INSERT INTO trajectory_records(session_id, seq, json) VALUES (?, ?, ?)")
-        .run(header.sessionId, nextSeq, JSON.stringify(sequenced));
+        .run(header.sessionId, nextSeq, encodeBlobJson(sequenced).json);
       return sequenced;
     })();
   }
@@ -571,6 +719,44 @@ export class SessionDatabase {
         .query("SELECT json FROM trajectory_records WHERE session_id = ? ORDER BY seq")
         .all(sessionId) as { json: string }[]
     ).map((row) => JSON.parse(row.json));
+  }
+
+  pruneDaemonRetention(cutoffMs: number): string[] {
+    return this.database
+      .transaction(() => {
+        const cutoffIso = new Date(cutoffMs).toISOString();
+        const ids = (
+          this.database
+            .query(
+              `SELECT id FROM sessions
+              WHERE updated_at_ms < ?
+                AND (
+                  EXISTS (SELECT 1 FROM schedule_runs WHERE session_id = sessions.id)
+                  OR EXISTS (SELECT 1 FROM turns WHERE session_id = sessions.id)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM turns
+                   WHERE session_id = sessions.id
+                     AND status = 'running'
+                     AND started_at >= ?
+                )
+              ORDER BY id`,
+            )
+            .all(cutoffMs, cutoffIso) as { id: string }[]
+        ).map((row) => row.id);
+        if (ids.length === 0) return ids;
+        const deleteRuns = this.database.query("DELETE FROM schedule_runs WHERE session_id = ?");
+        const deleteTurns = this.database.query("DELETE FROM turns WHERE session_id = ?");
+        const deleteSession = this.database.query("DELETE FROM sessions WHERE id = ?");
+        for (const id of ids) {
+          deleteRuns.run(id);
+          deleteTurns.run(id);
+          deleteSession.run(id);
+          removeSessionArtifacts(this.configDir, id);
+        }
+        return ids;
+      })
+      .immediate();
   }
 
   pruneTrajectories(opts: { cutoff: string; keepSessionId?: string }): string[] {
@@ -602,6 +788,41 @@ export class SessionDatabase {
       .run(id, sessionId, startedAt);
   }
 
+  listRunningTurns(): { id: string; sessionId: string }[] {
+    return this.database
+      .query(
+        "SELECT id, session_id AS sessionId FROM turns WHERE status = 'running' ORDER BY started_at, id",
+      )
+      .all() as { id: string; sessionId: string }[];
+  }
+
+  maxDaemonEventSeq(turnId: string): number {
+    const row = this.database
+      .query("SELECT COALESCE(MAX(seq), 0) AS seq FROM daemon_events WHERE turn_id = ?")
+      .get(turnId) as { seq: number };
+    return row.seq;
+  }
+
+  turnLastSeq(turnId: string): number {
+    const row = this.database
+      .query("SELECT last_seq AS seq FROM turns WHERE id = ?")
+      .get(turnId) as { seq: number } | null;
+    return row?.seq ?? 0;
+  }
+
+  setTurnLastSeq(turnId: string, seq: number): void {
+    this.database
+      .query("UPDATE turns SET last_seq = MAX(last_seq, ?) WHERE id = ?")
+      .run(seq, turnId);
+  }
+
+  lastPersistedDaemonEvent(turnId: string): unknown {
+    const row = this.database
+      .query("SELECT json FROM daemon_events WHERE turn_id = ? ORDER BY seq DESC LIMIT 1")
+      .get(turnId) as { json: string } | null;
+    return row === null ? undefined : JSON.parse(row.json);
+  }
+
   hasTurn(id: string): boolean {
     return (
       (this.database.query("SELECT id FROM turns WHERE id = ?").get(id) as {
@@ -610,16 +831,28 @@ export class SessionDatabase {
     );
   }
 
-  finishTurn(id: string, finishedAt: string): void {
+  finishTurn(
+    id: string,
+    finishedAt: string,
+    status: "complete" | "interrupted" = "complete",
+  ): void {
     this.database
-      .query("UPDATE turns SET status = 'complete', finished_at = ? WHERE id = ?")
-      .run(finishedAt, id);
+      .query("UPDATE turns SET status = ?, finished_at = ? WHERE id = ?")
+      .run(status, finishedAt, id);
+  }
+
+  interruptTurn(id: string, finishedAt: string, seq: number, event: unknown): void {
+    this.database.transaction(() => {
+      this.appendDaemonEvent(id, seq, event);
+      this.finishTurn(id, finishedAt, "interrupted");
+    })();
   }
 
   appendDaemonEvent(turnId: string, seq: number, event: unknown): void {
     this.database
       .query("INSERT INTO daemon_events(turn_id, seq, json) VALUES (?, ?, ?)")
-      .run(turnId, seq, JSON.stringify(event));
+      .run(turnId, seq, encodeBlobJson(event).json);
+    this.setTurnLastSeq(turnId, seq);
   }
 
   listDaemonEventsAfter(turnId: string, afterSeq: number): unknown[] {
@@ -651,13 +884,24 @@ export class SessionDatabase {
     nextRunAtMs: number | null;
     enabled: number;
     createdAt: string;
+    maxDurationSeconds: MaxDuration | null;
   }): void {
     this.database
       .query(
-        `INSERT INTO schedules(id, task, cwd, timing_json, next_run_at_ms, enabled, running, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+        `INSERT INTO schedules(id, task, cwd, timing_json, next_run_at_ms, enabled, running, created_at, max_duration_seconds)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(row.id, row.task, row.cwd, row.timingJson, row.nextRunAtMs, row.enabled, row.createdAt);
+      .run(
+        row.id,
+        row.task,
+        row.cwd,
+        row.timingJson,
+        row.nextRunAtMs,
+        row.enabled,
+        SchedulePhase.idle,
+        row.createdAt,
+        row.maxDurationSeconds,
+      );
   }
 
   listSchedules(): ScheduleRecord[] {
@@ -677,9 +921,28 @@ export class SessionDatabase {
     const existing = this.getSchedule(id);
     if (existing === undefined) return false;
     this.database
-      .query("UPDATE schedules SET enabled = 0, next_run_at_ms = NULL WHERE id = ?")
+      .query(
+        "UPDATE schedules SET enabled = 0, next_run_at_ms = NULL, pause_reason = NULL WHERE id = ?",
+      )
       .run(id);
     return true;
+  }
+
+  resumeSchedule(id: string, nowMs: number): ScheduleRecord | "not-found" | "disabled" {
+    return this.database.transaction(() => {
+      const existing = this.getSchedule(id);
+      if (existing === undefined) return "not-found";
+      if (!existing.enabled && existing.pauseReason === null) return "disabled";
+      if (existing.enabled) return existing;
+      this.database
+        .query(
+          `UPDATE schedules
+              SET enabled = 1, pause_reason = NULL, consecutive_failures = 0, next_run_at_ms = ?
+            WHERE id = ?`,
+        )
+        .run(nowMs, id);
+      return this.getSchedule(id) ?? "not-found";
+    })();
   }
 
   listDueSchedules(nowMs: number): ScheduleRecord[] {
@@ -687,92 +950,140 @@ export class SessionDatabase {
       this.database
         .query(
           `SELECT * FROM schedules
-            WHERE enabled = 1 AND running = 0 AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ?
+            WHERE enabled = 1 AND running = ? AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ?
             ORDER BY next_run_at_ms, id`,
         )
-        .all(nowMs) as ScheduleRow[]
+        .all(SchedulePhase.idle, nowMs) as ScheduleRow[]
     ).map(scheduleFromRow);
   }
 
   skipMissedSchedules(nowMs: number): void {
     this.database.transaction(() => {
-      this.database.query("UPDATE schedules SET running = 0").run();
+      const inFlight = (
+        this.database
+          .query("SELECT id FROM schedules WHERE running = ?")
+          .all(SchedulePhase.claimed) as { id: string }[]
+      ).map((row) => row.id);
+      const retry = new Set(inFlight);
+      this.database.query("UPDATE schedules SET running = ?").run(SchedulePhase.idle);
       for (const schedule of this.listEnabledSchedules()) {
         if (schedule.nextRunAtMs === null || schedule.nextRunAtMs > nowMs) continue;
-        if (schedule.timing.kind === "once") {
-          this.database
-            .query("UPDATE schedules SET enabled = 0, next_run_at_ms = NULL WHERE id = ?")
-            .run(schedule.id);
-          continue;
-        }
+        if (retry.has(schedule.id)) continue;
+        const next = consumeSlot(schedule.timing, schedule.nextRunAtMs, nowMs);
         this.database
-          .query("UPDATE schedules SET next_run_at_ms = ? WHERE id = ?")
-          .run(
-            advanceInterval(schedule.nextRunAtMs, schedule.timing.everySeconds * 1000, nowMs),
-            schedule.id,
-          );
+          .query("UPDATE schedules SET enabled = ?, next_run_at_ms = ? WHERE id = ?")
+          .run(next.enabled ? 1 : 0, next.nextRunAtMs, schedule.id);
       }
     })();
   }
 
-  claimSchedule(id: string, nowMs: number): ScheduleRecord | undefined {
+  claimSchedule(id: string, nowMs: number): ScheduleClaim | undefined {
     return this.database.transaction(() => {
       const row = this.database
         .query(
           `SELECT * FROM schedules
-            WHERE id = ? AND enabled = 1 AND running = 0
+            WHERE id = ? AND enabled = 1 AND running = ?
               AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ?`,
         )
-        .get(id, nowMs) as ScheduleRow | null;
+        .get(id, SchedulePhase.idle, nowMs) as ScheduleRow | null;
       if (row === null) return undefined;
-      const schedule = scheduleFromRow(row);
-      if (schedule.timing.kind === "once") {
-        this.database
-          .query(
-            "UPDATE schedules SET running = 1, enabled = 0, next_run_at_ms = NULL WHERE id = ?",
-          )
-          .run(id);
-      } else {
-        this.database
-          .query("UPDATE schedules SET running = 1, next_run_at_ms = ? WHERE id = ?")
-          .run(
-            advanceInterval(schedule.nextRunAtMs!, schedule.timing.everySeconds * 1000, nowMs),
-            id,
-          );
-      }
-      return this.getSchedule(id);
+      this.database
+        .query("UPDATE schedules SET running = ? WHERE id = ?")
+        .run(SchedulePhase.claimed, id);
+      return {
+        ...scheduleFromRow({ ...row, running: SchedulePhase.claimed }),
+        slot: { scheduleId: id, atMs: row.next_run_at_ms as SlotAtMs },
+      };
     })();
   }
 
   clearScheduleRunning(id: string): void {
-    this.database.query("UPDATE schedules SET running = 0 WHERE id = ?").run(id);
+    this.database
+      .query("UPDATE schedules SET running = ? WHERE id = ?")
+      .run(SchedulePhase.idle, id);
   }
 
-  insertScheduleRun(row: {
-    id: string;
-    scheduleId: string;
-    sessionId: string;
-    status: string;
-    response: string | null;
-    error: string | null;
-    startedAt: string;
-    finishedAt: string | null;
-  }): void {
-    this.database
-      .query(
-        `INSERT INTO schedule_runs(id, schedule_id, session_id, status, response, error, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        row.id,
-        row.scheduleId,
-        row.sessionId,
-        row.status,
-        row.response,
-        row.error,
-        row.startedAt,
-        row.finishedAt,
-      );
+  beginScheduleFire(
+    slot: ScheduleSlot,
+    run: { runId: string; sessionId: string; startedAt: string },
+    nowMs: number,
+  ): ScheduleFiring | undefined {
+    return this.database.transaction(() => {
+      const row = this.database
+        .query("SELECT * FROM schedules WHERE id = ? AND running = ? AND next_run_at_ms = ?")
+        .get(slot.scheduleId, SchedulePhase.claimed, slot.atMs) as ScheduleRow | null;
+      if (row === null) return undefined;
+      const after = consumeSlot(scheduleFromRow(row).timing, slot.atMs, nowMs);
+      this.database
+        .query("UPDATE schedules SET enabled = ?, next_run_at_ms = ?, running = ? WHERE id = ?")
+        .run(after.enabled ? 1 : 0, after.nextRunAtMs, SchedulePhase.firing, slot.scheduleId);
+      this.database
+        .query(
+          `INSERT INTO schedule_runs(id, schedule_id, session_id, status, response, error, started_at, finished_at)
+           VALUES (?, ?, ?, 'running', NULL, NULL, ?, NULL)`,
+        )
+        .run(run.runId, slot.scheduleId, run.sessionId, run.startedAt);
+      return { slot, ...run, [nextRunAtMsAfterBegin]: after.nextRunAtMs };
+    })();
+  }
+
+  commitScheduleFire(firing: ScheduleFiring, outcome: ScheduleFireOutcome, nowMs: number): void {
+    this.database.transaction(() => {
+      const finishedAt = new Date(nowMs).toISOString();
+      const updated = this.database
+        .query(
+          `UPDATE schedule_runs
+              SET status = ?, response = ?, error = ?, finished_at = ?
+            WHERE id = ?`,
+        )
+        .run(outcome.status, outcome.response, outcome.error, finishedAt, firing.runId);
+      if (updated.changes === 0) {
+        this.database
+          .query(
+            `INSERT INTO schedule_runs(id, schedule_id, session_id, status, response, error, started_at, finished_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            firing.runId,
+            firing.slot.scheduleId,
+            firing.sessionId,
+            outcome.status,
+            outcome.response,
+            outcome.error,
+            firing.startedAt,
+            finishedAt,
+          );
+      }
+      const schedule = this.getSchedule(firing.slot.scheduleId);
+      if (schedule === undefined) return;
+      const cadence = cadenceAfterFire({
+        timing: schedule.timing,
+        consecutiveFailures: schedule.consecutiveFailures,
+        slotMs: firing.slot.atMs,
+        failed: outcome.status !== "complete",
+        error: outcome.error,
+        nowMs,
+      });
+      const applied = this.database
+        .query(
+          `UPDATE schedules
+              SET consecutive_failures = ?, pause_reason = ?, enabled = ?, next_run_at_ms = ?
+            WHERE id = ? AND next_run_at_ms IS ?`,
+        )
+        .run(
+          cadence.consecutiveFailures,
+          cadence.pauseReason,
+          cadence.enabled ? 1 : 0,
+          cadence.nextRunAtMs,
+          firing.slot.scheduleId,
+          firing[nextRunAtMsAfterBegin],
+        );
+      if (applied.changes === 1 && cadence.runStatus === "paused") {
+        this.database
+          .query("UPDATE schedule_runs SET status = ? WHERE id = ?")
+          .run(cadence.runStatus, firing.runId);
+      }
+    })();
   }
 
   listScheduleRuns(scheduleId: string): ScheduleRunRecord[] {
@@ -815,6 +1126,198 @@ export class SessionDatabase {
     }
   }
 
+  private scanOrScrub(write: boolean): SecretScan {
+    const scan = emptyScan();
+    this.scanMessageRows(scan, write);
+    this.scanRecapRows(scan, write);
+    this.scanEncodedTable("trajectory_records", scan, write);
+    this.scanEncodedTable("daemon_events", scan, write);
+    this.scanLegacyJsonl(join(this.configDir, "sessions"), "session", scan, write);
+    this.scanLegacyJsonl(join(this.configDir, TRAJECTORIES_DIRNAME), "trajectory", scan, write);
+    return scan;
+  }
+
+  private scanMessageRows(scan: SecretScan, write: boolean): void {
+    const ids = this.listSessionIds();
+    const update = write
+      ? this.database.query("UPDATE messages SET json = ? WHERE id = ?")
+      : undefined;
+    for (const id of ids) {
+      const rows = this.database
+        .query("SELECT id, json FROM messages WHERE session_id = ? ORDER BY seq")
+        .all(id) as { id: number; json: string }[];
+      const parsed: unknown[] = [];
+      for (const row of rows) {
+        try {
+          parsed.push(JSON.parse(row.json));
+        } catch {
+          scan.unreadable += 1;
+          parsed.push(undefined);
+        }
+      }
+      const withheld = withheldToolCallIds(parsed.filter((value) => value !== undefined));
+      for (const [index, row] of rows.entries()) {
+        const value = parsed[index];
+        if (value === undefined) continue;
+        const encoded = encodeMessageJson(value, withheld);
+        if (encoded.json === row.json) continue;
+        addScan(scan, encoded.found, true);
+        update?.run(encoded.json, row.id);
+      }
+    }
+  }
+
+  private scanRecapRows(scan: SecretScan, write: boolean): void {
+    const rows = this.database
+      .query(
+        "SELECT id, compact_recap_json AS json FROM sessions WHERE compact_recap_json IS NOT NULL",
+      )
+      .all() as { id: string; json: string }[];
+    const update = write
+      ? this.database.query("UPDATE sessions SET compact_recap_json = ? WHERE id = ?")
+      : undefined;
+    for (const row of rows) {
+      let value: unknown;
+      try {
+        value = JSON.parse(row.json);
+      } catch {
+        scan.unreadable += 1;
+        continue;
+      }
+      const encoded = encodeRecapJson(value);
+      if (encoded.json === row.json) continue;
+      addScan(scan, encoded.found, true);
+      update?.run(encoded.json, row.id);
+    }
+  }
+
+  private scanEncodedTable(
+    table: "trajectory_records" | "daemon_events",
+    scan: SecretScan,
+    write: boolean,
+  ): void {
+    const rows = this.database.query(`SELECT rowid AS id, json FROM ${table}`).all() as {
+      id: number;
+      json: string;
+    }[];
+    const update = write
+      ? this.database.query(`UPDATE ${table} SET json = ? WHERE rowid = ?`)
+      : undefined;
+    for (const row of rows) {
+      let value: unknown;
+      try {
+        value = JSON.parse(row.json);
+      } catch {
+        scan.unreadable += 1;
+        continue;
+      }
+      const encoded = encodeBlobJson(value);
+      if (encoded.json === row.json) continue;
+      addScan(scan, encoded.found, true);
+      update?.run(encoded.json, row.id);
+    }
+  }
+
+  private scanLegacyJsonl(
+    dir: string,
+    kind: "session" | "trajectory",
+    scan: SecretScan,
+    write: boolean,
+  ): void {
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir).filter((entry) => entry.endsWith(".jsonl"))) {
+      const path = join(dir, name);
+      let raw: string;
+      try {
+        raw = readFileSync(path, "utf8");
+      } catch {
+        scan.unreadable += 1;
+        continue;
+      }
+      const endedWithNewline = raw.endsWith("\n");
+      const lines = raw.split("\n");
+      if (lines.at(-1) === "") lines.pop();
+      if (kind === "session") {
+        const parsed: unknown[] = [];
+        const jsonOut: string[] = [];
+        let dirty = false;
+        for (const line of lines) {
+          let value: unknown;
+          try {
+            value = JSON.parse(line);
+          } catch {
+            scan.unreadable += 1;
+            jsonOut.push(line);
+            parsed.push(undefined);
+            continue;
+          }
+          parsed.push(value);
+          jsonOut.push(line);
+        }
+        const messages = parsed.slice(1).filter((value) => value !== undefined);
+        const withheld = withheldToolCallIds(messages);
+        for (let index = 0; index < jsonOut.length; index++) {
+          const value = parsed[index];
+          if (value === undefined) continue;
+          const encoded =
+            index === 0 ? this.encodeSessionHeader(value) : encodeMessageJson(value, withheld);
+          if (encoded.json === jsonOut[index]) continue;
+          addScan(scan, encoded.found, true);
+          jsonOut[index] = encoded.json;
+          dirty = true;
+        }
+        if (write && dirty) {
+          atomicWriteFile(
+            path,
+            `${jsonOut.join("\n")}${endedWithNewline || jsonOut.length > 0 ? "\n" : ""}`,
+          );
+        }
+        continue;
+      }
+      let dirty = false;
+      const jsonOut: string[] = [];
+      for (const line of lines) {
+        let value: unknown;
+        try {
+          value = JSON.parse(line);
+        } catch {
+          scan.unreadable += 1;
+          jsonOut.push(line);
+          continue;
+        }
+        const encoded = encodeBlobJson(value);
+        if (encoded.json !== line) {
+          addScan(scan, encoded.found, true);
+          dirty = true;
+        }
+        jsonOut.push(encoded.json);
+      }
+      if (write && dirty) {
+        atomicWriteFile(
+          path,
+          `${jsonOut.join("\n")}${endedWithNewline || jsonOut.length > 0 ? "\n" : ""}`,
+        );
+      }
+    }
+  }
+
+  private encodeSessionHeader(value: unknown): { json: string; found: SecretTally } {
+    if (typeof value !== "object" || value === null) return encodeBlobJson(value);
+    const record = value as SessionState;
+    if (record.compact === undefined || record.compact.status !== "compacted") {
+      return { json: JSON.stringify(value) ?? "null", found: {} };
+    }
+    const recap = encodeRecapJson(record.compact.recap);
+    return {
+      json:
+        JSON.stringify({
+          ...record,
+          compact: { ...record.compact, recap: JSON.parse(recap.json) },
+        }) ?? "null",
+      found: recap.found,
+    };
+  }
+
   private writeSession(state: SessionState, importedAtMs?: number): void {
     const existing = this.database
       .query("SELECT * FROM sessions WHERE id = ?")
@@ -822,11 +1325,8 @@ export class SessionDatabase {
     const messages = this.database
       .query("SELECT id, seq, json FROM messages WHERE session_id = ? ORDER BY seq")
       .all(state.id) as MessageRow[];
-    const encoded = state.messages.map((message) => {
-      const json = JSON.stringify(message);
-      if (json === undefined) throw new Error("Session messages must be JSON-serializable");
-      return json;
-    });
+    const storedMessages = persistBinaryArtifacts(state.messages, this.configDir, state.id);
+    const encoded = encodeSessionMessages(storedMessages).json;
     let commonPrefix = 0;
     while (
       commonPrefix < messages.length &&
@@ -846,6 +1346,7 @@ export class SessionDatabase {
         commonSuffix++;
       }
     }
+    const compact = compactFields(state.compact);
     const headerChanged =
       existing === null ||
       existing.cwd !== state.cwd ||
@@ -853,7 +1354,9 @@ export class SessionDatabase {
       existing.permission_mode !== state.permissionMode ||
       existing.model !== (state.model ?? null) ||
       existing.provider !== (state.provider ?? null) ||
-      existing.reasoning_effort !== (state.reasoningEffort ?? null);
+      existing.reasoning_effort !== (state.reasoningEffort ?? null) ||
+      existing.compact_window_start !== compact.windowStart ||
+      existing.compact_recap_json !== compact.recapJson;
     const messagesChanged = commonPrefix !== messages.length || commonPrefix !== encoded.length;
     if (!headerChanged && !messagesChanged) return;
 
@@ -864,8 +1367,9 @@ export class SessionDatabase {
     this.database
       .query(
         `INSERT INTO sessions (
-           id, cwd, system_prompt, permission_mode, model, provider, reasoning_effort, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           id, cwd, system_prompt, permission_mode, model, provider, reasoning_effort,
+           compact_window_start, compact_recap_json, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            cwd = excluded.cwd,
            system_prompt = excluded.system_prompt,
@@ -873,6 +1377,8 @@ export class SessionDatabase {
            model = excluded.model,
            provider = excluded.provider,
            reasoning_effort = excluded.reasoning_effort,
+           compact_window_start = excluded.compact_window_start,
+           compact_recap_json = excluded.compact_recap_json,
            updated_at_ms = excluded.updated_at_ms`,
       )
       .run(
@@ -883,6 +1389,8 @@ export class SessionDatabase {
         state.model ?? null,
         state.provider ?? null,
         state.reasoningEffort ?? null,
+        compact.windowStart,
+        compact.recapJson,
         updatedAt,
       );
     if (!messagesChanged) return;

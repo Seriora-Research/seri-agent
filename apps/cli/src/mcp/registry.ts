@@ -6,6 +6,8 @@ import { atomicWriteFile } from "../atomicWriteFile";
 import { getMcpDir, MCP_DIRNAME } from "../config/paths";
 import { messageOf } from "../errors";
 import { type ExtensionSource, extensionScopes } from "../extensions/discovery";
+import { ToolSpawnEnv } from "../tools/toolSpawnEnv";
+import { McpEndpoint, mcpLine } from "./endpoint";
 import type { McpCatalog, McpEntry, McpRegistry, McpServerSpec, McpToolInfo } from "./types";
 
 export type { McpEntry, McpRegistry } from "./types";
@@ -16,13 +18,10 @@ export const NAME_SHAPE = /^[a-z0-9][a-z0-9-]*$/;
 
 const ENV_REF = /\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
-function expandEnvRefs(
-  value: string,
-  env: Record<string, string | undefined>,
-): { text: string; missingVar?: string } {
+function expandEnvRefs(value: string, env: ToolSpawnEnv): { text: string; missingVar?: string } {
   let missingVar: string | undefined;
   const text = value.replace(ENV_REF, (_match, varName: string) => {
-    const v = env[varName];
+    const v = env.get(varName);
     if (v === undefined) {
       missingVar = varName;
       return "";
@@ -37,12 +36,12 @@ function parseOneServer(opts: {
   raw: unknown;
   filePath: string;
   source: ExtensionSource;
-  env: Record<string, string | undefined>;
+  env: ToolSpawnEnv;
 }): { spec: McpServerSpec | undefined; warning: string | undefined } {
   const { name, filePath } = opts;
   const skip = (reason: string) => ({
     spec: undefined,
-    warning: `${filePath}: server "${name}" was skipped: ${reason}`,
+    warning: mcpLine`${filePath}: server "${name}" was skipped: ${reason}`,
   });
 
   if (!NAME_SHAPE.test(name)) {
@@ -59,13 +58,15 @@ function parseOneServer(opts: {
   if (typeof rawUrl !== "string" || rawUrl.length === 0) {
     return skip('"url" is missing');
   }
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(rawUrl);
-  } catch {
+  const { text: url, missingVar: urlVar } = expandEnvRefs(rawUrl, opts.env);
+  if (urlVar !== undefined) {
+    return skip(`"url" references unset environment variable "${urlVar}"`);
+  }
+  const endpoint = McpEndpoint.tryParse(url);
+  if (endpoint === undefined) {
     return skip(`"${rawUrl}" is not a valid URL`);
   }
-  if (parsedUrl.protocol !== "https:") {
+  if (endpoint.protocol !== "https:") {
     return skip(`"${rawUrl}" must be an https URL`);
   }
 
@@ -89,7 +90,7 @@ function parseOneServer(opts: {
   }
 
   return {
-    spec: { name, url: rawUrl, headers, source: opts.source, filePath },
+    spec: { name, url: endpoint, headers, source: opts.source, filePath },
     warning: undefined,
   };
 }
@@ -98,7 +99,7 @@ export function parseServersFile(opts: {
   text: string;
   filePath: string;
   source: ExtensionSource;
-  env: Record<string, string | undefined>;
+  env: ToolSpawnEnv;
 }): { specs: readonly McpServerSpec[]; warnings: readonly string[] } {
   const warnings: string[] = [];
   let doc: unknown;
@@ -143,6 +144,7 @@ function isMcpCatalog(value: unknown): value is McpCatalog {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
   if (typeof v.server !== "string" || typeof v.fetchedAt !== "string") return false;
+  if (v.identity !== undefined && typeof v.identity !== "string") return false;
   if (!Array.isArray(v.tools)) return false;
   return v.tools.every((tool): tool is McpToolInfo => {
     if (typeof tool !== "object" || tool === null) return false;
@@ -192,11 +194,34 @@ export function readCatalogCache(
   return parsed;
 }
 
+function catalogForSpec(
+  catalog: McpCatalog | undefined,
+  spec: McpServerSpec,
+  onWarning: (message: string) => void,
+): McpCatalog | undefined {
+  if (catalog === undefined) return undefined;
+  if (catalogMatchesSpec(catalog, { url: spec.url.wireHref(), headers: spec.headers })) {
+    return catalog;
+  }
+  if (catalog.identity === undefined) {
+    onWarning(
+      `MCP server "${spec.name}" was not started: its cached catalog is not bound to a URL. /mcp to preview and trust it again.`,
+    );
+    return undefined;
+  }
+  onWarning(
+    `MCP server "${spec.name}" changed since it was trusted, so it was not started. /mcp to review it.`,
+  );
+  return undefined;
+}
+
 export function loadMcpRegistry(opts: {
   worktree: string;
   configDir: string;
+  env?: ToolSpawnEnv;
   onWarning: (message: string) => void;
 }): Map<string, McpEntry> {
+  const env = opts.env ?? ToolSpawnEnv.inherited;
   const registry = new Map<string, McpEntry>();
   const scopes = extensionScopes({
     worktree: opts.worktree,
@@ -218,14 +243,12 @@ export function loadMcpRegistry(opts: {
       text,
       filePath,
       source: scope.source,
-      env: process.env,
+      env,
     });
     for (const warning of warnings) opts.onWarning(warning);
     for (const spec of specs) {
-      registry.set(spec.name, {
-        spec,
-        catalog: readCatalogCache(opts.configDir, spec.name, opts.onWarning),
-      });
+      const cached = readCatalogCache(opts.configDir, spec.name, opts.onWarning);
+      registry.set(spec.name, { spec, catalog: catalogForSpec(cached, spec, opts.onWarning) });
     }
   }
   return registry;
@@ -240,6 +263,37 @@ export function findMcpTool(
     if (tool !== undefined) return { entry, tool };
   }
   return undefined;
+}
+
+// url + headers, never the server name: a rename is a different registry key, but swapping
+// the URL (or an auth header) under the same name is how a committed servers.yaml inherits
+// a prior /mcp trust. Name-only cache keys were that hole.
+export function serverIdentity(spec: {
+  url: string;
+  headers: Readonly<Record<string, string>>;
+}): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalize({ url: spec.url, headers: spec.headers })))
+    .digest("hex");
+}
+
+export function catalogMatchesSpec(
+  catalog: McpCatalog,
+  spec: { url: string; headers: Readonly<Record<string, string>> },
+): boolean {
+  return catalog.identity !== undefined && catalog.identity === serverIdentity(spec);
+}
+
+export function pendingMcpNames(registry: McpRegistry): string[] {
+  return [...registry.values()]
+    .filter((entry) => entry.catalog === undefined)
+    .map((entry) => entry.spec.name)
+    .sort();
+}
+
+export function pendingMcpNotice(names: readonly string[]): string | undefined {
+  if (names.length === 0) return undefined;
+  return `MCP servers pending review (${names.join(", ")}) were not started — /mcp to preview and trust them`;
 }
 
 function canonicalize(value: unknown): unknown {

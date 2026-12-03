@@ -1,7 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
-import type { DaemonDescriptor, DaemonEvent, PublicLoopEvent } from "@seri/daemon-client";
+import {
+  type DaemonDescriptor,
+  type DaemonEvent,
+  isTerminalDaemonEvent,
+  type PublicLoopEvent,
+} from "@seri/daemon-client";
 import type { CliDeps } from "../cli";
+import { loadTrajectoryConfig } from "../config/config";
 import { SessionDatabase } from "../session/database";
 import {
   type AcquiredDaemonLock,
@@ -10,7 +16,7 @@ import {
   writeDaemonDescriptor,
 } from "./descriptor";
 import { flushIdleSession } from "./idle";
-import { approvalBodySchema, turnRequestSchema } from "./protocol";
+import { approvalBodySchema, resolveTurnPermissionsDir, turnRequestSchema } from "./protocol";
 import { createRunScheduled } from "./scheduled";
 import { type RunScheduled, Scheduler, ScheduleValidationError } from "./scheduler";
 import { DaemonSessionManager, type ExecuteTurn, SessionNotFoundError } from "./sessionManager";
@@ -77,7 +83,7 @@ function sseResponse(
         } catch {
           return;
         }
-        if (event.event.type === "turn-complete") closeOnce();
+        if (isTerminalDaemonEvent(event.event)) closeOnce();
       };
       const unsubscribe = subscribe(send);
       if (unsubscribe === undefined) {
@@ -162,7 +168,13 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<StartedDaem
       idleMs: opts.idleMs,
       onIdleFlush,
     });
-    scheduler = new Scheduler(database, runScheduled, opts.now, opts.tickMs);
+    scheduler = new Scheduler(
+      database,
+      runScheduled,
+      opts.now,
+      opts.tickMs,
+      loadTrajectoryConfig(opts.configDir).retentionDays,
+    );
     server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -174,7 +186,7 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<StartedDaem
         const path = url.pathname;
 
         if (req.method === "GET" && path === "/v1/health") {
-          return json(200, { v: 1, pid: process.pid });
+          return json(200, { v: 1, pid: process.pid, maxDuration: true });
         }
 
         if (req.method === "POST" && path === "/v1/turns") {
@@ -186,6 +198,8 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<StartedDaem
           }
           const parsed = turnRequestSchema.safeParse(body);
           if (!parsed.success) return json(400, { error: "invalid turn request" });
+          const turnPermissionsDir = resolveTurnPermissionsDir(parsed.data.profile, permissionsDir);
+          if (turnPermissionsDir === undefined) return json(400, { error: "unknown profile" });
           try {
             const started = await manager.startTurn({
               task: parsed.data.task,
@@ -193,6 +207,9 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<StartedDaem
               cwd: parsed.data.cwd,
               permissionMode: parsed.data.permissionMode,
               promptChannel: parsed.data.permissionPrompts === "none" ? "none" : undefined,
+              env: parsed.data.env,
+              permissionsDir: turnPermissionsDir,
+              maxDuration: parsed.data.maxDurationSeconds,
             });
             return sseResponse(started.subscribe, req.signal);
           } catch (error) {
@@ -266,6 +283,15 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<StartedDaem
 
         if (req.method === "GET" && path === "/v1/schedules") {
           return json(200, { schedules: database.listSchedules() });
+        }
+
+        const scheduleResumeMatch = path.match(/^\/v1\/schedules\/([^/]+)\/resume$/);
+        if (req.method === "POST" && scheduleResumeMatch !== null) {
+          const id = decodeURIComponent(scheduleResumeMatch[1]!);
+          const result = scheduler.resume(id);
+          if (result === "not-found") return json(404, { error: "schedule not found" });
+          if (result === "disabled") return json(409, { error: "schedule is disabled" });
+          return json(200, result);
         }
 
         const scheduleRunsMatch = path.match(/^\/v1\/schedules\/([^/]+)\/runs$/);

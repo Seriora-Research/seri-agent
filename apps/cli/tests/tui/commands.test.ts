@@ -34,6 +34,8 @@ import {
 } from "../../src/provider/catalog";
 import bundledManifest from "../../src/provider/catalog-manifest.json";
 import { modelPickerSubscribedProviders } from "../../src/provider/subscriptions";
+import { COMPACT_HISTORY_PREFIX } from "../../src/loop/compaction";
+import { createConversation, windowOf } from "../../src/loop/conversation";
 import type { SessionState } from "../../src/session/session";
 import {
   configKeyInfo,
@@ -303,9 +305,10 @@ describe("decideModelPickerOpen", () => {
     expect(rows[0]?.rerouteTo).toBeUndefined();
   });
 
-  test("/model passes modelPickerSubscribedProviders the overlay flag", () => {
+  test("/model waits for the live catalog, then overlays via catalogForModelPicker", () => {
     const src = readFileSync(join(import.meta.dir, "../../src/cli.ts"), "utf8");
     expect(src).toContain("catalogForModelPicker(");
+    expect(src).toContain("getModelCatalog(undefined, undefined, configDir)");
     expect(src).toContain("modelPickerSubscribedProviders(configDir, isCodexPlanCatalogApplied())");
     expect(src).not.toContain('isCodexPlanCatalogApplied() ? new Set<ModelProvider>(["openai"])');
   });
@@ -1030,14 +1033,14 @@ describe("decideEffortOpen", () => {
 describe.skipIf(!isGitAvailable())("decideUndo", () => {
   test("restores the previous file state and reports what changed", () => {
     const snapshot = checkpointer();
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c1",
       args: { path: join(workTree, "a.txt") },
       rewindTo: 1,
     });
     writeFileSync(join(workTree, "a.txt"), "after\n");
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c2",
       args: { path: join(workTree, "a.txt") },
@@ -1057,7 +1060,7 @@ describe.skipIf(!isGitAvailable())("decideUndo", () => {
   }, 30_000);
 
   test("reports no change when the checkpoint is already the current state", () => {
-    checkpointer()({
+    checkpointer().onBeforeMutation({
       tool: "write_file",
       toolCallId: "c1",
       args: { path: join(workTree, "a.txt") },
@@ -1075,7 +1078,7 @@ describe.skipIf(!isGitAvailable())("decideUndo", () => {
 
   test("reports preserved files instead of claiming no change when a candidate was held back", () => {
     const snapshot = checkpointer();
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c1",
       args: { path: join(workTree, "a.txt") },
@@ -1083,7 +1086,7 @@ describe.skipIf(!isGitAvailable())("decideUndo", () => {
     });
     // Direct write skips the ledger, so the two records share one tree and /undo 1 is the step.
     writeFileSync(join(workTree, "b.txt"), "created outside write_file\n");
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c2",
       args: { path: join(workTree, "a.txt") },
@@ -1106,14 +1109,14 @@ describe.skipIf(!isGitAvailable())("decideUndo", () => {
 
   test("onPlan fires with the plan before the restore mutates the worktree", () => {
     const snapshot = checkpointer();
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c1",
       args: { path: join(workTree, "a.txt") },
       rewindTo: 1,
     });
     writeFileSync(join(workTree, "a.txt"), "after\n");
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c2",
       args: { path: join(workTree, "a.txt") },
@@ -1139,14 +1142,14 @@ describe.skipIf(!isGitAvailable())("decideUndo", () => {
 describe.skipIf(!isGitAvailable())("decideRestore", () => {
   test("restores the named commit and reports it", () => {
     const snapshot = checkpointer();
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c1",
       args: { path: join(workTree, "a.txt") },
       rewindTo: 1,
     });
     writeFileSync(join(workTree, "a.txt"), "after\n");
-    snapshot({
+    snapshot.onBeforeMutation({
       tool: "write_file",
       toolCallId: "c2",
       args: { path: join(workTree, "a.txt") },
@@ -1172,7 +1175,7 @@ describe.skipIf(!isGitAvailable())("decideRestore", () => {
 
 describe.skipIf(!isGitAvailable())("decideRewind", () => {
   test("truncates the session's messages, touches no file, and reports what was dropped", () => {
-    checkpointer()({
+    checkpointer().onBeforeMutation({
       tool: "write_file",
       toolCallId: "c1",
       args: { path: join(workTree, "a.txt") },
@@ -1203,7 +1206,7 @@ describe.skipIf(!isGitAvailable())("decideRewind", () => {
   }, 30_000);
 
   test("does not record the barrier until recordBarrier() is called", () => {
-    checkpointer()({
+    checkpointer().onBeforeMutation({
       tool: "write_file",
       toolCallId: "c1",
       args: { path: join(workTree, "a.txt") },
@@ -1245,6 +1248,7 @@ describe("decideClear", () => {
       permissionMode: "auto",
       model: "gpt-5",
       provider: "openai",
+      reasoningEffort: "high",
       messages: [{ role: "user", content: "hi" }],
     });
 
@@ -1254,6 +1258,54 @@ describe("decideClear", () => {
     expect(next.permissionMode).toBe(before.permissionMode);
     expect(next.model).toBe(before.model);
     expect(next.provider).toBe(before.provider);
+    expect(next.reasoningEffort).toBe(before.reasoningEffort);
+  });
+
+  test("drops the compact recap so the new session does not inherit prior tool-call history", () => {
+    const recap: ModelMessage = {
+      role: "user",
+      content:
+        `${COMPACT_HISTORY_PREFIX} 3 earlier messages condensed]\n` +
+        "Goal: ran the run skill\nProgress: p\nBlockers: b\nNext steps: n",
+    };
+    const skillCall: ModelMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: "toolu_SHARED",
+          toolName: "skill",
+          input: { name: "run" },
+        },
+      ],
+    };
+    const before = session({
+      messages: [
+        { role: "user", content: "hi" },
+        skillCall,
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "toolu_SHARED",
+              toolName: "skill",
+              output: { type: "text", value: "ok" },
+            },
+          ],
+        },
+        { role: "assistant", content: "done" },
+      ],
+      compact: { status: "compacted", windowStart: 3, recap },
+    });
+
+    const { next } = decideClear(before, configDir, "new-id");
+
+    expect(next.messages).toEqual([]);
+    expect(next.compact).toBeUndefined();
+    expect(JSON.stringify(next)).not.toContain("toolu_SHARED");
+    expect(JSON.stringify(before)).toContain("toolu_SHARED");
+    expect(windowOf(createConversation(next.messages, next.compact))).toEqual([]);
   });
 
   test("rebuilds systemPrompt from cwd's AGENTS.md instead of carrying the old one over", () => {
@@ -1359,6 +1411,7 @@ describe("decideConfigOpen", () => {
     "SERI_TUI_BACKGROUND",
     "SERI_ALLOW_UNSANDBOXED_COMMANDS",
     "SERI_BLOCK_READS_OUTSIDE_WORKING_DIRECTORIES",
+    "SERI_COMPACTION_THRESHOLD",
   ];
   const originalEnv = Object.fromEntries(KNOWN_KEYS.map((name) => [name, process.env[name]]));
 
@@ -1389,6 +1442,7 @@ describe("decideConfigOpen", () => {
       "SERI_TUI_BACKGROUND",
       "SERI_ALLOW_UNSANDBOXED_COMMANDS",
       "SERI_BLOCK_READS_OUTSIDE_WORKING_DIRECTORIES",
+      "SERI_COMPACTION_THRESHOLD",
     ]);
     expect(rows.every((row) => row.source === "unset" && row.removable === false)).toBe(true);
   });
@@ -1481,6 +1535,15 @@ describe("decideConfigOpen", () => {
     expect(configKeyInfo("SERI_REASONING_EFFORT").description.length).toBeLessThanOrEqual(78);
     expect(
       decideConfigOpen(configConfigDir).find((r) => r.key === "SERI_REASONING_EFFORT")?.kind,
+    ).toBe("string");
+  });
+
+  test("SERI_COMPACTION_THRESHOLD has a real label, non-empty description, and kind: string", () => {
+    expect(configKeyInfo("SERI_COMPACTION_THRESHOLD").label).not.toBe("SERI_COMPACTION_THRESHOLD");
+    expect(configKeyInfo("SERI_COMPACTION_THRESHOLD").description).not.toBe("");
+    expect(configKeyInfo("SERI_COMPACTION_THRESHOLD").description.length).toBeLessThanOrEqual(78);
+    expect(
+      decideConfigOpen(configConfigDir).find((r) => r.key === "SERI_COMPACTION_THRESHOLD")?.kind,
     ).toBe("string");
   });
 

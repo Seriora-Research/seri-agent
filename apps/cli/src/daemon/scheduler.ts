@@ -1,15 +1,33 @@
 import { randomUUID } from "node:crypto";
 import type { ScheduleRequest, ScheduleTiming } from "@seri/daemon-client";
+import { DEFAULT_TRAJECTORY_RETENTION_DAYS } from "../config/config";
+import { type MaxDuration, parseMaxDuration } from "../loop/timeLimit";
 import {
   createScheduledToolDefinitions,
   DISPATCH_TOOL_NAME,
   READ_ONLY_TOOL_NAMES,
   WRITE_TOOL_NAMES,
 } from "../provider/tools";
-import { TODO_TOOL_NAME } from "../todo/tool";
 import type { RunPolicy } from "../runtime/types";
-import type { ScheduleRecord, SessionDatabase } from "../session/database";
+import type {
+  ScheduleClaim,
+  ScheduleFireOutcome,
+  ScheduleRecord,
+  SessionDatabase,
+} from "../session/database";
 import type { SessionState } from "../session/session";
+import { TODO_TOOL_NAME } from "../todo/tool";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function sqliteBusy(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    ((error as { code?: string }).code === "SQLITE_BUSY" ||
+      (error as { code?: string }).code === "SQLITE_BUSY_SNAPSHOT" ||
+      /locked/i.test(error.message))
+  );
+}
 
 const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -25,11 +43,16 @@ export type ScheduledRunInput = {
   session: SessionState;
   tools: ReturnType<typeof createScheduledToolDefinitions>;
   policy: Extract<RunPolicy, { origin: "scheduled" }>;
+  maxDuration?: MaxDuration;
 };
 
-export type RunScheduled = (
-  input: ScheduledRunInput,
-) => Promise<{ response?: string; error?: string }>;
+export type ScheduledRunResult = { response?: string; error?: string; timedOut?: true };
+
+export type RunScheduled = (input: ScheduledRunInput) => Promise<ScheduledRunResult>;
+
+export type ParsedScheduleRequest = Omit<ScheduleRequest, "maxDurationSeconds"> & {
+  maxDurationSeconds: MaxDuration | null;
+};
 
 export function scheduledRunPolicy(): Extract<RunPolicy, { origin: "scheduled" }> {
   return {
@@ -63,7 +86,7 @@ export function assertScheduledToolset(
   }
 }
 
-export function parseScheduleRequest(body: unknown): ScheduleRequest {
+export function parseScheduleRequest(body: unknown): ParsedScheduleRequest {
   if (typeof body !== "object" || body === null) {
     throw new ScheduleValidationError("invalid schedule request");
   }
@@ -86,7 +109,17 @@ export function parseScheduleRequest(body: unknown): ScheduleRequest {
     cwd: record.cwd,
     timing,
     allowModelReads: true,
+    maxDurationSeconds: parseScheduleMaxDuration(record.maxDurationSeconds),
   };
+}
+
+function parseScheduleMaxDuration(value: unknown): MaxDuration | null {
+  if (value === undefined) return null;
+  const parsed = parseMaxDuration(typeof value === "number" ? value : Number.NaN);
+  if (typeof parsed === "object") {
+    throw new ScheduleValidationError(`maxDurationSeconds ${parsed.error}`);
+  }
+  return parsed;
 }
 
 function parseTiming(value: unknown): ScheduleTiming {
@@ -129,10 +162,12 @@ export class Scheduler {
     private readonly runScheduled: RunScheduled,
     private readonly now: () => number = () => Date.now(),
     private readonly tickMs = 60_000,
+    private readonly retentionDays: number = DEFAULT_TRAJECTORY_RETENTION_DAYS,
   ) {}
 
   start(): void {
     this.database.skipMissedSchedules(this.now());
+    this.pruneExpired();
     this.timer = setInterval(() => {
       void this.tick();
     }, this.tickMs);
@@ -159,8 +194,13 @@ export class Scheduler {
       nextRunAtMs,
       enabled: 1,
       createdAt: new Date(now).toISOString(),
+      maxDurationSeconds: parsed.maxDurationSeconds,
     });
     return this.database.getSchedule(id)!;
+  }
+
+  resume(id: string): ScheduleRecord | "not-found" | "disabled" {
+    return this.database.resumeSchedule(id, this.now());
   }
 
   async tick(): Promise<void> {
@@ -168,6 +208,7 @@ export class Scheduler {
     this.ticking = true;
     try {
       const now = this.now();
+      this.pruneExpired();
       for (const due of this.database.listDueSchedules(now)) {
         const claimed = this.database.claimSchedule(due.id, now);
         if (claimed === undefined) continue;
@@ -182,52 +223,68 @@ export class Scheduler {
     }
   }
 
-  private async fire(schedule: ScheduleRecord): Promise<void> {
-    const sessionId = randomUUID();
+  private pruneExpired(): void {
+    try {
+      this.database.pruneDaemonRetention(this.now() - this.retentionDays * DAY_MS);
+    } catch (error) {
+      if (!sqliteBusy(error)) throw error;
+    }
+  }
+
+  private mintScheduledSession(schedule: ScheduleRecord): SessionState | undefined {
     const session: SessionState = {
-      id: sessionId,
+      id: randomUUID(),
       cwd: schedule.cwd,
       systemPrompt: "",
       permissionMode: "read-only",
       messages: [],
     };
-    this.database.saveSession(session);
-    session.messages = [{ role: "user", content: schedule.task }];
-    this.database.saveSession(session);
-
-    const tools = createScheduledToolDefinitions(schedule.cwd);
-    assertScheduledToolset(tools);
-    const policy = scheduledRunPolicy();
-    const startedAt = new Date(this.now()).toISOString();
-    const runId = randomUUID();
     try {
+      this.database.saveSession(session);
+      session.messages = [{ role: "user", content: schedule.task }];
+      this.database.saveSession(session);
+      return session;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async fire(schedule: ScheduleClaim): Promise<void> {
+    const session = this.mintScheduledSession(schedule);
+    if (session === undefined) return;
+
+    const startedAt = new Date(this.now()).toISOString();
+    const firing = this.database.beginScheduleFire(
+      schedule.slot,
+      { runId: randomUUID(), sessionId: session.id, startedAt },
+      this.now(),
+    );
+    if (firing === undefined) return;
+    const commit = (
+      status: ScheduleFireOutcome["status"],
+      response: string | null,
+      error: string | null,
+    ): void => {
+      this.database.commitScheduleFire(firing, { status, response, error }, this.now());
+    };
+    try {
+      const tools = createScheduledToolDefinitions(schedule.cwd);
+      assertScheduledToolset(tools);
+      const policy = scheduledRunPolicy();
       const result = await this.runScheduled({
         scheduleId: schedule.id,
         session,
         tools,
         policy,
+        maxDuration: schedule.maxDurationSeconds ?? undefined,
       });
-      this.database.insertScheduleRun({
-        id: runId,
-        scheduleId: schedule.id,
-        sessionId,
-        status: result.error === undefined ? "complete" : "error",
-        response: result.response ?? null,
-        error: result.error ?? null,
-        startedAt,
-        finishedAt: new Date(this.now()).toISOString(),
-      });
+      commit(
+        result.timedOut === true ? "timed-out" : result.error === undefined ? "complete" : "error",
+        result.response ?? null,
+        result.error ?? null,
+      );
     } catch (error) {
-      this.database.insertScheduleRun({
-        id: runId,
-        scheduleId: schedule.id,
-        sessionId,
-        status: "error",
-        response: null,
-        error: error instanceof Error ? error.message : String(error),
-        startedAt,
-        finishedAt: new Date(this.now()).toISOString(),
-      });
+      commit("error", null, error instanceof Error ? error.message : String(error));
     }
   }
 }

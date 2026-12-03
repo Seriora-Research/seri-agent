@@ -98,6 +98,25 @@ describe("resolveRoute", () => {
     expect(route.reason).toBe("OPENROUTER_API_KEY");
   });
 
+  test("reroutes to the native sibling when two keyed siblings exist", () => {
+    const multi: ModelCatalog = {
+      ...catalog,
+      entries: [...catalog.entries, entry({ id: "groq/shared-model", provider: "google" })],
+    };
+    const route = resolveRoute(
+      multi,
+      { model: "shared-model", provider: "groq" },
+      new Set(["google", "openrouter"]),
+    );
+    expect(route).toEqual({
+      model: "groq/shared-model",
+      provider: "google",
+      rerouted: true,
+      reason: "GROQ_API_KEY",
+      credential: "key",
+    });
+  });
+
   test("an explicit pick wins over a native sibling even when both have a key", () => {
     const route = resolveRoute(
       catalog,
@@ -360,6 +379,86 @@ describe("resolveRoute", () => {
       );
       expect(route.rerouted).toBe(true);
       expect(route.credential).toBe("key");
+    });
+  });
+
+  describe("Vercel AI Gateway as an OpenRouter peer", () => {
+    const peer: ModelCatalog = {
+      ...catalog,
+      entries: [...catalog.entries, entry({ id: "anthropic/claude-sonnet-5", provider: "vercel" })],
+    };
+
+    test("with both aggregator keys, an explicit Vercel pick stays on vercel", () => {
+      const route = resolveRoute(
+        peer,
+        { model: "anthropic/claude-sonnet-5", provider: "vercel" },
+        new Set(["openrouter", "vercel"]),
+      );
+      expect(route).toEqual({
+        model: "anthropic/claude-sonnet-5",
+        provider: "vercel",
+        rerouted: false,
+        credential: "key",
+      });
+    });
+
+    test("with both aggregator keys, an explicit OpenRouter pick stays on openrouter", () => {
+      const route = resolveRoute(
+        peer,
+        { model: "anthropic/claude-sonnet-5", provider: "openrouter" },
+        new Set(["openrouter", "vercel"]),
+      );
+      expect(route).toEqual({
+        model: "anthropic/claude-sonnet-5",
+        provider: "openrouter",
+        rerouted: false,
+        credential: "key",
+      });
+    });
+
+    test("with only a Vercel key, an OpenRouter sibling reroutes to vercel", () => {
+      const route = resolveRoute(
+        peer,
+        { model: "anthropic/claude-sonnet-5", provider: "openrouter" },
+        new Set(["vercel"]),
+      );
+      expect(route).toEqual({
+        model: "anthropic/claude-sonnet-5",
+        provider: "vercel",
+        rerouted: true,
+        reason: "OPENROUTER_API_KEY",
+        credential: "key",
+      });
+    });
+
+    test("with only an OpenRouter key, a Vercel sibling reroutes to openrouter", () => {
+      const route = resolveRoute(
+        peer,
+        { model: "anthropic/claude-sonnet-5", provider: "vercel" },
+        new Set(["openrouter"]),
+      );
+      expect(route).toEqual({
+        model: "anthropic/claude-sonnet-5",
+        provider: "openrouter",
+        rerouted: true,
+        reason: "AI_GATEWAY_API_KEY",
+        credential: "key",
+      });
+    });
+
+    test("a Vercel key stays a key route under a seri plan that unused-marks OpenRouter", () => {
+      const route = resolveRoute(
+        peer,
+        { model: "anthropic/claude-sonnet-5", provider: "vercel" },
+        new Set(["openrouter", "vercel"]),
+        "pro",
+      );
+      expect(route).toEqual({
+        model: "anthropic/claude-sonnet-5",
+        provider: "vercel",
+        rerouted: false,
+        credential: "key",
+      });
     });
   });
 });

@@ -2,6 +2,8 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import type { ModelCatalogEntry } from "@seri/model-catalog";
 import type { ModelMessage } from "ai";
+import { buildFileChange } from "../../src/fileChange";
+import { COMPACTION_YIELD_LOW_MESSAGE } from "../../src/loop/compactionHold";
 import type { LoopEvent } from "../../src/loop/loop";
 import type { McpPanelRow } from "../../src/mcp/commands";
 import type { SessionState } from "../../src/session/session";
@@ -15,10 +17,10 @@ import type {
 } from "../../src/tui/state/commands";
 import { initialTuiState, type TuiState, tuiReducer } from "../../src/tui/state/reducer";
 import { renderLiveToolActivity, summarizeArgs } from "../../src/tui/state/toolActivity";
-import { buildFileChange } from "../../src/fileChange";
 import { TOOL_INDENT } from "../../src/tui/theme/spacing";
-import { ERROR_MARK, TREE_BRANCH } from "../../src/tui/theme/theme";
+import { ERROR_MARK, TREE_BRANCH, WARNING_MARK } from "../../src/tui/theme/theme";
 import { estimateTokens, formatTokenProgress, type TokenProgress } from "../../src/tui/util/format";
+import { MAX_LIVE_TRANSCRIPT_ROWS } from "../../src/tui/util/liveTranscript";
 
 function session(overrides: Partial<SessionState<ModelMessage>> = {}): SessionState<ModelMessage> {
   return {
@@ -529,6 +531,11 @@ describe("tuiReducer: transcript role tagging", () => {
       { type: "retry", attempt: 1 },
       { type: "done", reason: "no-tool-call" },
       { type: "error", error: "boom" },
+      {
+        type: "compaction-held",
+        reason: "yield-low",
+        message: COMPACTION_YIELD_LOW_MESSAGE,
+      },
     ];
 
     let state = initialTuiState(session());
@@ -696,6 +703,29 @@ describe("tuiReducer: loop-event", () => {
     expect(state.toolActivity).toEqual([]);
   });
 
+  test("compaction-held is a warning line, not an error status", () => {
+    const state = apply(undefined, {
+      type: "compaction-held",
+      reason: "yield-low",
+      message: COMPACTION_YIELD_LOW_MESSAGE,
+    });
+    expect(state.transcript.at(-1)?.text).toBe(`${WARNING_MARK}${COMPACTION_YIELD_LOW_MESSAGE}`);
+    expect(state.status).toBe("");
+    expect(state.transcript.at(-1)?.text.startsWith(ERROR_MARK)).toBe(false);
+  });
+
+  test("message-trimmed is a system warning naming the omitted characters", () => {
+    const state = apply(undefined, {
+      type: "message-trimmed",
+      trims: [{ index: 1, tokensBefore: 40_000, omittedChars: 80_000 }],
+    });
+    expect(state.transcript.at(-1)?.role).toBe("system");
+    expect(state.transcript.at(-1)?.text).toBe(
+      `${WARNING_MARK}trimmed a message that exceeded the model window (80000 characters omitted)`,
+    );
+    expect(state.status).toBe("");
+  });
+
   test("a hosted quota hard-stop stays unmarked and tagged, not an ERROR_MARK line", () => {
     const notice =
       "Included spend this month is used up. Hosted routes will not run until 1 Oct 2026 UTC.";
@@ -818,6 +848,25 @@ describe("tuiReducer: loop-event", () => {
       role: "system",
       text: "↻ rate-limited or unavailable; retrying (attempt 1)",
     });
+  });
+
+  test("model-refusal pushes the sentence and then the done line", () => {
+    const state = apply(undefined, {
+      type: "done",
+      reason: "model-refusal",
+      text: "I can't help with that.",
+    });
+    expect(state.transcript).toEqual([
+      { role: "system", text: "I can't help with that." },
+      { role: "system", text: "done: model-refusal", muted: true },
+    ]);
+  });
+
+  test("an empty model-refusal pushes only the done line", () => {
+    const state = apply(undefined, { type: "done", reason: "model-refusal", text: "" });
+    expect(state.transcript).toEqual([
+      { role: "system", text: "done: model-refusal", muted: true },
+    ]);
   });
 
   test("done flushes streamed text and clears status", () => {
@@ -2309,6 +2358,32 @@ describe("tuiReducer: subagent-child-event", () => {
     expect(panel(state).subagents[0]?.status).toBe("done");
   });
 
+  test("a child model-refusal is not an ordinary done card", () => {
+    let state = initialTuiState(session());
+    state = tuiReducer(state, childEvent("t1:0", "explore", "find a", { type: "child-started" }));
+    state = tuiReducer(
+      state,
+      childEvent("t1:0", "explore", "find a", {
+        type: "done",
+        reason: "model-refusal",
+        text: "I can't help with that.",
+      }),
+    );
+
+    expect(panel(state).subagents[0]?.status).toBe("error");
+  });
+
+  test.each(["aborted", "timed-out"] as const)(
+    "a child stopped as %s is an aborted card",
+    (reason) => {
+      let state = initialTuiState(session());
+      state = tuiReducer(state, childEvent("t1:0", "explore", "find a", { type: "child-started" }));
+      state = tuiReducer(state, childEvent("t1:0", "explore", "find a", { type: "done", reason }));
+
+      expect(panel(state).subagents[0]?.status).toBe("aborted");
+    },
+  );
+
   test("a non-dispatch tool-result does not clear the roster", () => {
     let state = initialTuiState(session());
     state = tuiReducer(state, childEvent("t1:0", "explore", "find a", { type: "child-started" }));
@@ -3125,5 +3200,57 @@ describe("tuiReducer: reasoning spans", () => {
 
     const nextTurn = tuiReducer(state, { type: "turn-started", startedAt: 1, inputEstimate: 0 });
     expect(nextTurn.reasoning).toEqual({ expanded: false });
+  });
+});
+
+describe("tuiReducer: live transcript cap", () => {
+  test("drops the oldest live rows past MAX_LIVE_TRANSCRIPT_ROWS", () => {
+    const messages: ModelMessage[] = [{ role: "user", content: "keep me" }];
+    let state = initialTuiState(session({ messages }));
+    for (let i = 0; i <= MAX_LIVE_TRANSCRIPT_ROWS; i++) {
+      state = tuiReducer(state, { type: "transcript-append", line: `line ${i}` });
+    }
+    expect(state.transcript).toHaveLength(MAX_LIVE_TRANSCRIPT_ROWS);
+    expect(state.transcript[0]).toEqual({ role: "system", text: "line 1" });
+    expect(state.transcript.at(-1)).toEqual({
+      role: "system",
+      text: `line ${MAX_LIVE_TRANSCRIPT_ROWS}`,
+    });
+    expect(state.session.messages).toEqual([{ role: "user", content: "keep me" }]);
+  });
+
+  test("transcript-cleared still empties a capped transcript", () => {
+    let state = initialTuiState(session());
+    for (let i = 0; i <= MAX_LIVE_TRANSCRIPT_ROWS; i++) {
+      state = tuiReducer(state, { type: "transcript-append", line: `line ${i}` });
+    }
+    expect(state.transcript).toHaveLength(MAX_LIVE_TRANSCRIPT_ROWS);
+    const next = tuiReducer(state, { type: "transcript-cleared" });
+    expect(next.transcript).toEqual([]);
+  });
+
+  test("caps each child transcript independently", () => {
+    let state = tuiReducer(
+      initialTuiState(session()),
+      childEvent("t1:0", "explore", "find a", { type: "child-started" }),
+    );
+    for (let i = 0; i <= MAX_LIVE_TRANSCRIPT_ROWS; i++) {
+      state = tuiReducer(
+        state,
+        childEvent("t1:0", "explore", "find a", { type: "text-delta", text: `line ${i}` }),
+      );
+      state = tuiReducer(
+        state,
+        childEvent("t1:0", "explore", "find a", { type: "done", reason: "no-tool-call" }),
+      );
+    }
+    const child = state.subagents[0];
+    expect(child?.transcript).toHaveLength(MAX_LIVE_TRANSCRIPT_ROWS);
+    expect(child?.transcript[0]).toEqual({ role: "assistant", text: "line 1" });
+    expect(child?.transcript.at(-1)).toEqual({
+      role: "assistant",
+      text: `line ${MAX_LIVE_TRANSCRIPT_ROWS}`,
+    });
+    expect(state.transcript).toEqual([]);
   });
 });

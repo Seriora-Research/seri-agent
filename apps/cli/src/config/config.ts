@@ -1,9 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile } from "../atomicWriteFile";
-import { getConfigDir } from "./paths";
-
-export const CONFIG_FILENAME = "config.json";
+import { CONFIG_FILENAME, getConfigDir } from "./paths";
 
 function configPath(configDir: string): string {
   return join(configDir, CONFIG_FILENAME);
@@ -148,6 +146,21 @@ export function loadTrajectoryConfig(configDir?: string): TrajectoryConfig {
     enabled: configBoolean(configValue("SERI_TRAJECTORY_ENABLED", config)),
     retentionDays: parseRetentionDays(configValue("SERI_TRAJECTORY_RETENTION_DAYS", config)),
   };
+}
+
+export const COMPACTION_THRESHOLD_CONFIG_KEY = "SERI_COMPACTION_THRESHOLD";
+
+export function parseCompactionThreshold(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1) return undefined;
+  return parsed;
+}
+
+export function loadCompactionThreshold(configDir?: string): number | undefined {
+  return parseCompactionThreshold(
+    configValue(COMPACTION_THRESHOLD_CONFIG_KEY, loadConfig(configDir)),
+  );
 }
 
 export function persistDefaultReasoningEffort(tier: string, configDir?: string): void {

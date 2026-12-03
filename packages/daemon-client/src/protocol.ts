@@ -8,7 +8,31 @@ export type TurnRequest = {
   cwd?: string;
   permissionMode?: PermissionModeWire;
   permissionPrompts?: "none";
+  /**
+   * The complete environment for this turn's tool subprocesses. It replaces
+   * the daemon process environment and is not merged with it. Omit the field
+   * to inherit the daemon's environment. An empty object is a replace with
+   * no variables. Not stored on the session.
+   */
+  env?: Record<string, string>;
+  /**
+   * Named permission profile for this turn's grants and path denials.
+   * Omit the field to use the daemon's permissions.yaml.
+   * Not stored on the session.
+   */
+  profile?: string;
+  /** Wall-clock limit for this turn's run, in whole seconds from 1 to 2147483. Omit for no limit. */
+  maxDurationSeconds?: number;
 };
+
+/** String-valued snapshot of `process.env`, dropping keys whose value is unset. */
+export function snapshotProcessEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const snapshot: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) snapshot[key] = value;
+  }
+  return snapshot;
+}
 
 export type PublicLoopEvent =
   | { type: "text-delta"; text: string }
@@ -24,7 +48,12 @@ export type PublicLoopEvent =
   | { type: "usage"; usage: unknown; cost?: unknown }
   | { type: "retry"; attempt: number }
   | { type: "tool-allowed"; name: string }
-  | { type: "done"; reason: string }
+  | { type: "compaction-held"; reason: "yield-low"; message: string }
+  | {
+      type: "message-trimmed";
+      trims: readonly { index: number; tokensBefore: number; omittedChars: number }[];
+    }
+  | { type: "done"; reason: string; text?: string }
   | { type: "error"; error: string };
 
 export type DaemonEvent = {
@@ -37,6 +66,7 @@ export type DaemonEvent = {
     | { type: "approval-request"; requestId: string; toolName: string; args: unknown }
     | { type: "archivist"; trigger: string; staged: boolean }
     | { type: "turn-complete"; exitCode: 0 | 1 }
+    | { type: "turn-interrupted" }
     | { type: string; [key: string]: unknown };
 };
 
@@ -51,6 +81,8 @@ export type DaemonDescriptor = {
 export type HealthResponse = {
   v: 1;
   pid: number;
+  /** Present when this daemon honors `maxDurationSeconds` on turns and schedules. */
+  maxDuration?: true;
 };
 
 export type ScheduleTiming =
@@ -62,6 +94,8 @@ export type ScheduleRequest = {
   cwd: string;
   timing: ScheduleTiming;
   allowModelReads: true;
+  /** Wall-clock limit for each fire, in whole seconds from 1 to 2147483. Omit for no limit. */
+  maxDurationSeconds?: number;
 };
 
 export function isDaemonEnvelope(value: unknown): value is DaemonEvent {
@@ -83,8 +117,15 @@ export function isKnownDaemonEvent(event: DaemonEvent["event"]): boolean {
     event.type === "loop" ||
     event.type === "approval-request" ||
     event.type === "archivist" ||
-    event.type === "turn-complete"
+    event.type === "turn-complete" ||
+    event.type === "turn-interrupted"
   );
+}
+
+export function isTerminalDaemonEvent(
+  event: DaemonEvent["event"],
+): event is { type: "turn-complete"; exitCode: 0 | 1 } | { type: "turn-interrupted" } {
+  return event.type === "turn-complete" || event.type === "turn-interrupted";
 }
 
 export function isLoopDaemonEvent(

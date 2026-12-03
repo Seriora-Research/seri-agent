@@ -3,10 +3,10 @@ import { fileChangeFromTool, fileChangePlainText } from "../fileChange";
 import type { LoopEvent } from "../loop/loop";
 import type { ArchivistReport } from "../memory/archivist";
 import type { CostReport } from "../provider/cost";
-import type { DispatchResult } from "../subagents/dispatch";
-import { ARCHIVIST_MARK } from "../tui/theme/theme";
+import type { SubagentStatus } from "../subagents/dispatch";
 import { formatTodoLines, parseTodoList } from "../todo/list";
 import { TODO_TOOL_NAME } from "../todo/tool";
+import { ARCHIVIST_MARK } from "../tui/theme/theme";
 import { type CheckOutcome, writeFileVerification } from "../verify/outcome";
 
 export const USAGE = `Usage:
@@ -17,13 +17,16 @@ export const USAGE = `Usage:
   seri serve                      start the foreground loopback daemon for this profile
   seri exec <task>                run one task through an already-running daemon
   seri doctor                     print a local install and config report
+  seri doctor --scrub             rewrite stored transcripts, replacing secret-shaped values
   seri update                     replace this binary from GitHub Releases
   seri --version | --help
 
 Options:
   --max-turns <n>                 stop after n model turns (default 500)
+  --max-duration <seconds>        stop after this many seconds of wall-clock time (exit 1)
   --profile <name>                use the named profile's config, auth, permissions, sessions
                                     and checkpoints (or SERI_PROFILE; the flag wins)
+  --scrub                         with seri doctor, rewrite residual secret-shaped values
   --dangerously-skip-permissions  run every tool with no approval prompt (attended use only)
   --permission-prompts <mode>     none denies anything that would prompt; the permission mode still decides
   --                              everything after this is the task, flags included:
@@ -126,18 +129,41 @@ function verificationSuffix(verification: CheckOutcome): string {
   }
 }
 
-function dispatchSummary(
-  result: unknown,
-): { ran: number; total: number; tokens: number | undefined } | undefined {
-  const value = result as Partial<DispatchResult> | undefined;
-  if (!Array.isArray(value?.results)) return undefined;
-  const ran = value.results.filter((r) => r.doneReason !== undefined).length;
-  const tokens = value.totalUsage?.totalTokens;
-  return {
-    ran,
-    total: value.results.length,
-    tokens: typeof tokens === "number" ? tokens : undefined,
+function isSubagentStatus(value: unknown): value is SubagentStatus {
+  return (
+    value === "succeeded" || value === "failed" || value === "cancelled" || value === "not-run"
+  );
+}
+
+function dispatchTally(result: unknown):
+  | {
+      total: number;
+      counts: Record<SubagentStatus, number>;
+      tokens: number | undefined;
+    }
+  | undefined {
+  if (result === null || typeof result !== "object" || !("results" in result)) return undefined;
+  if (!Array.isArray(result.results)) return undefined;
+  const counts: Record<SubagentStatus, number> = {
+    succeeded: 0,
+    failed: 0,
+    cancelled: 0,
+    "not-run": 0,
   };
+  for (const row of result.results) {
+    if (row === null || typeof row !== "object" || !("status" in row)) continue;
+    const status: unknown = row.status;
+    if (isSubagentStatus(status)) counts[status] += 1;
+  }
+  const tokens =
+    "totalUsage" in result &&
+    result.totalUsage !== null &&
+    typeof result.totalUsage === "object" &&
+    "totalTokens" in result.totalUsage &&
+    typeof result.totalUsage.totalTokens === "number"
+      ? result.totalUsage.totalTokens
+      : undefined;
+  return { total: result.results.length, counts, tokens };
 }
 
 export function toolResultLine(event: Extract<LoopEvent, { type: "tool-result" }>): string {
@@ -149,14 +175,18 @@ export function toolResultLine(event: Extract<LoopEvent, { type: "tool-result" }
       return lines.length === 0 ? "→ todo" : `→ todo\n${lines.join("\n")}`;
     }
   }
-  const dispatch = event.name === "dispatch_subagents" ? dispatchSummary(event.result) : undefined;
+  const dispatch = event.name === "dispatch_subagents" ? dispatchTally(event.result) : undefined;
   if (dispatch !== undefined) {
-    const tokens = dispatch.tokens === undefined ? "" : `, ${dispatch.tokens} tokens`;
+    const started = dispatch.total - dispatch.counts["not-run"];
     const tasks =
-      dispatch.ran === dispatch.total
+      started === dispatch.total
         ? `${dispatch.total} ${dispatch.total === 1 ? "task" : "tasks"}`
-        : `${dispatch.ran} of ${dispatch.total} tasks`;
-    return `✓ Dispatched subagents done (${tasks}${tokens})`;
+        : `${started} of ${dispatch.total} tasks`;
+    const failed = dispatch.counts.failed === 0 ? "" : `, ${dispatch.counts.failed} failed`;
+    const cancelled =
+      dispatch.counts.cancelled === 0 ? "" : `, ${dispatch.counts.cancelled} cancelled`;
+    const tokens = dispatch.tokens === undefined ? "" : `, ${dispatch.tokens} tokens`;
+    return `✓ Dispatched subagents done (${tasks}${failed}${cancelled}${tokens})`;
   }
   const verification = writeFileVerification(event.result);
   return `✓ ${event.name} done${verification === undefined ? "" : verificationSuffix(verification)}`;
@@ -164,6 +194,12 @@ export function toolResultLine(event: Extract<LoopEvent, { type: "tool-result" }
 
 export function toolAllowedLine(name: string): string {
   return `✓ ${escapeControlChars(name)} approved for the rest of this run`;
+}
+
+export function messageTrimLine(trims: readonly { omittedChars: number }[]): string {
+  const omitted = trims.reduce((sum, trim) => sum + trim.omittedChars, 0);
+  const subject = trims.length === 1 ? "a message" : "messages";
+  return `trimmed ${subject} that exceeded the model window (${omitted} characters omitted)`;
 }
 
 export function printEvent(event: LoopEvent): void {
@@ -191,6 +227,12 @@ export function printEvent(event: LoopEvent): void {
     case "compacted":
       console.log(`\n⚙ compacted ${event.evictedCount} messages`);
       break;
+    case "compaction-held":
+      console.warn(event.message);
+      break;
+    case "message-trimmed":
+      console.warn(messageTrimLine(event.trims));
+      break;
     // The SDK retry callback is handed neither the error nor the delay, so this line cannot name which of 429 or 5xx it was.
     case "retry":
       console.log(`\n↻ rate-limited or unavailable; retrying (attempt ${event.attempt})`);
@@ -200,12 +242,23 @@ export function printEvent(event: LoopEvent): void {
     case "messages-updated":
       break;
     case "done":
+      if (event.reason === "model-refusal" && event.text.length > 0) {
+        console.log(`\n${event.text}`);
+      }
       console.log(`\n(done: ${event.reason})`);
       if (event.reason === "repeated-denials") {
         console.log("Several tool calls were refused in a row, so the run stopped. Run /mode to");
         console.log(
           "switch to auto, or answer 'a' at the next write_file/edit prompt to allow it.",
         );
+      }
+      if (event.reason === "destructive-denied") {
+        console.log(
+          "A destructive remove or move was refused, so the run stopped instead of trying an equivalent command.",
+        );
+      }
+      if (event.reason === "timed-out") {
+        console.log("The run reached its --max-duration limit, so it stopped.");
       }
       break;
     case "error":

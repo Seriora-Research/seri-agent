@@ -11,6 +11,7 @@ import {
   USAGE,
 } from "../../src/cli/output";
 import { buildFileChange } from "../../src/fileChange";
+import { COMPACTION_YIELD_LOW_MESSAGE } from "../../src/loop/compactionHold";
 import type { ArchivistReport } from "../../src/memory/archivist";
 import { ARCHIVIST_MARK } from "../../src/tui/theme/theme";
 
@@ -191,7 +192,7 @@ describe("toolResultLine", () => {
       type: "tool-result",
       name: "dispatch_subagents",
       result: {
-        results: [{ doneReason: "no-tool-call" }, { doneReason: "no-tool-call" }],
+        results: [{ status: "succeeded" }, { status: "succeeded" }],
         totalUsage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
       },
     });
@@ -202,7 +203,7 @@ describe("toolResultLine", () => {
     const line = toolResultLine({
       type: "tool-result",
       name: "dispatch_subagents",
-      result: { results: [{ doneReason: "no-tool-call" }], totalUsage: {} },
+      result: { results: [{ status: "succeeded" }], totalUsage: {} },
     });
     expect(line).toBe("✓ Dispatched subagents done (1 task)");
   });
@@ -212,11 +213,43 @@ describe("toolResultLine", () => {
       type: "tool-result",
       name: "dispatch_subagents",
       result: {
-        results: [{ doneReason: "no-tool-call" }, { doneReason: undefined }],
+        results: [{ status: "succeeded" }, { status: "not-run" }],
         totalUsage: {},
       },
     });
     expect(line).toBe("✓ Dispatched subagents done (1 of 2 tasks)");
+  });
+
+  test("dispatch_subagents counts a failed sibling as started", () => {
+    const line = toolResultLine({
+      type: "tool-result",
+      name: "dispatch_subagents",
+      result: {
+        results: [
+          { id: "t1:0", status: "failed" },
+          { id: "t1:1", status: "succeeded" },
+          { id: "t1:2", status: "succeeded" },
+        ],
+        totalUsage: {},
+      },
+    });
+    expect(line).toBe("✓ Dispatched subagents done (3 tasks, 1 failed)");
+  });
+
+  test("dispatch_subagents counts cancelled separately from tasks that never ran", () => {
+    const line = toolResultLine({
+      type: "tool-result",
+      name: "dispatch_subagents",
+      result: {
+        results: [
+          { id: "t1:0", status: "succeeded" },
+          { id: "t1:1", status: "cancelled" },
+          { id: "t1:2", status: "not-run" },
+        ],
+        totalUsage: {},
+      },
+    });
+    expect(line).toBe("✓ Dispatched subagents done (2 of 3 tasks, 1 cancelled)");
   });
 });
 
@@ -239,6 +272,116 @@ describe("approvalPromptText", () => {
     expect(approvalPromptText("bash", { command: "ls" }, false, "")).toBe(
       'Approve bash({"command":"ls"})? [y]es / [N]o ',
     );
+  });
+});
+
+describe("printEvent model-refusal", () => {
+  test("writes the sentence and the done line to stdout, and nothing to stderr", () => {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (msg?: unknown) => {
+      logs.push(String(msg));
+    };
+    console.error = (msg?: unknown) => {
+      errors.push(String(msg));
+    };
+    try {
+      printEvent({ type: "done", reason: "model-refusal", text: "I can't help with that." });
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+    expect(logs).toEqual(["\nI can't help with that.", "\n(done: model-refusal)"]);
+    expect(errors).toEqual([]);
+  });
+
+  test("a mixed text-delta then model-refusal keeps the sentence on its own line", () => {
+    const chunks: string[] = [];
+    const originalWrite = process.stdout.write.bind(process.stdout);
+    const originalLog = console.log;
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+      return true;
+    }) as typeof process.stdout.write;
+    console.log = (msg?: unknown) => {
+      chunks.push(`${String(msg)}\n`);
+    };
+    try {
+      printEvent({ type: "text-delta", text: "a normal answer" });
+      printEvent({ type: "done", reason: "model-refusal", text: "I can't help with that." });
+    } finally {
+      process.stdout.write = originalWrite;
+      console.log = originalLog;
+    }
+    expect(chunks.join("")).toBe(
+      "a normal answer\nI can't help with that.\n\n(done: model-refusal)\n",
+    );
+  });
+});
+
+describe("printEvent compaction-held", () => {
+  test("writes the hold reason to stderr, not stdout", () => {
+    const warns: string[] = [];
+    const originalWarn = console.warn;
+    const originalLog = console.log;
+    const logs: string[] = [];
+    console.warn = (msg: string) => warns.push(String(msg));
+    console.log = (msg: string) => logs.push(String(msg));
+    try {
+      printEvent({
+        type: "compaction-held",
+        reason: "yield-low",
+        message: COMPACTION_YIELD_LOW_MESSAGE,
+      });
+    } finally {
+      console.warn = originalWarn;
+      console.log = originalLog;
+    }
+    expect(warns).toEqual([COMPACTION_YIELD_LOW_MESSAGE]);
+    expect(logs).toEqual([]);
+  });
+});
+
+describe("printEvent message-trimmed", () => {
+  function captureWarn(fn: () => void): string[] {
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (msg: string) => lines.push(String(msg));
+    try {
+      fn();
+    } finally {
+      console.warn = original;
+    }
+    return lines;
+  }
+
+  test("writes how many characters were omitted", () => {
+    const lines = captureWarn(() =>
+      printEvent({
+        type: "message-trimmed",
+        trims: [{ index: 0, tokensBefore: 90_000, omittedChars: 120_000 }],
+      }),
+    );
+    expect(lines).toEqual([
+      "trimmed a message that exceeded the model window (120000 characters omitted)",
+    ]);
+  });
+
+  test("pluralizes when more than one message was trimmed", () => {
+    const lines = captureWarn(() =>
+      printEvent({
+        type: "message-trimmed",
+        trims: [
+          { index: 0, tokensBefore: 10, omittedChars: 4 },
+          { index: 2, tokensBefore: 10, omittedChars: 6 },
+        ],
+      }),
+    );
+    expect(lines).toEqual([
+      "trimmed messages that exceeded the model window (10 characters omitted)",
+    ]);
   });
 });
 

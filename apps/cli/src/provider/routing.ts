@@ -20,6 +20,7 @@ export const NATIVE_PROVIDERS: Record<ModelProvider, boolean> = {
   google: true,
   groq: false,
   openrouter: false,
+  vercel: false,
 
   xai: true,
 };
@@ -29,6 +30,14 @@ export function byRoutePriority(a: ModelCatalogEntry, b: ModelCatalogEntry): num
   const bTier = NATIVE_PROVIDERS[b.provider] ? 0 : 1;
   if (aTier !== bTier) return aTier - bTier;
   return CATALOG_PROVIDERS.indexOf(a.provider) - CATALOG_PROVIDERS.indexOf(b.provider);
+}
+
+function minBy<T>(items: readonly T[], compare: (a: T, b: T) => number): T | undefined {
+  let best: T | undefined;
+  for (const item of items) {
+    if (best === undefined || compare(item, best) < 0) best = item;
+  }
+  return best;
 }
 
 export type RouteCredential = "key" | "subscription" | "gateway";
@@ -116,8 +125,8 @@ export function resolveRoute(
       candidate.provider !== requested.provider &&
       (keys.has(candidate.provider) || subscribed.has(candidate.provider)),
   );
-
-  if (candidates.length === 0) {
+  const chosen = minBy(candidates, byRoutePriority);
+  if (chosen === undefined) {
     const gatewayEntry = gatewayCoverage(catalog, entry, plan, hostedActive);
     if (gatewayEntry !== undefined) {
       return {
@@ -129,8 +138,6 @@ export function resolveRoute(
     }
     return noReroute;
   }
-
-  const [chosen] = [...candidates].sort(byRoutePriority);
 
   return {
     model: chosen.id,

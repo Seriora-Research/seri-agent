@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import { type ModelMessage, type ToolSet, tool } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
@@ -7,7 +10,10 @@ import { createAskUserPark } from "../../src/ask-user/park";
 import { withAskUser } from "../../src/ask-user/tool";
 import { ASK_USER_TOOL_NAME } from "../../src/ask-user/types";
 import type { ToolCallClassifier } from "../../src/gate/classifier";
+import { createHookRunner } from "../../src/hooks/gate";
+import { COMPACT_HISTORY_PREFIX } from "../../src/loop/compaction";
 import { type ApprovalAnswer, type LoopEvent, runLoop } from "../../src/loop/loop";
+import { armTimeLimit, type MaxDuration, parseMaxDuration } from "../../src/loop/timeLimit";
 import { MCP_TOOL_NAME, mcpCallSubject } from "../../src/mcp/tool";
 import { toolDefinitions } from "../../src/provider/tools";
 import { isBashAvailable } from "../../src/tools/bash";
@@ -18,8 +24,10 @@ import {
   multiToolCallChunks,
   repeatedWriteCalls,
   streamResult,
+  TRUNCATED_TOOL_INPUT,
   textOnlyChunks,
   toolCallChunks,
+  truncatedToolCallChunks,
   usage,
 } from "./fixtures";
 
@@ -50,6 +58,257 @@ describe("runLoop", () => {
     expect(executed).toEqual([{ path: "a.txt" }]);
     expect(model.doStreamCalls).toHaveLength(2);
     expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("ok");
+  });
+
+  test("a resumed transcript with an unanswered tool-call is closed before the next model call", async () => {
+    const messages: ModelMessage[] = [
+      { role: "user", content: "sleep" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "call-1",
+            toolName: "bash",
+            input: { command: "sleep 60" },
+          },
+        ],
+      },
+      { role: "user", content: "continue" },
+    ];
+    const model = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+    });
+    const events = await collect(
+      runLoop({
+        model,
+        tools: makeTools(async () => "ok"),
+        messages,
+        permissionMode: "auto",
+      }),
+    );
+    expect(events.find((event) => event.type === "error")).toBeUndefined();
+    expect(events.at(-1)).toEqual({ type: "done", reason: "no-tool-call" });
+    const firstUpdate = events.find((event) => event.type === "messages-updated");
+    expect(firstUpdate).toMatchObject({
+      type: "messages-updated",
+      messages: [
+        { role: "user", content: "sleep" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "call-1",
+              toolName: "bash",
+              input: { command: "sleep 60" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-1",
+              toolName: "bash",
+              output: {
+                type: "execution-denied",
+                reason: 'Tool "bash" was cancelled by the user before it completed.',
+              },
+            },
+          ],
+        },
+        { role: "user", content: "continue" },
+      ],
+    });
+    expect(model.doStreamCalls).toHaveLength(1);
+  });
+
+  describe("truncated tool-call", () => {
+    function promptHasTruncatedInput(model: MockLanguageModelV4, callIndex: number): boolean {
+      return JSON.stringify(model.doStreamCalls[callIndex]?.prompt).includes("UNTERM_TOOL_ARG");
+    }
+
+    test("does not dispatch a call whose arguments were cut off by the output-token limit", async () => {
+      const executed: unknown[] = [];
+      const tools = makeTools(async (input) => {
+        executed.push(input);
+        return "ok";
+      });
+      const model = new MockLanguageModelV4({
+        doStream: [
+          streamResult(truncatedToolCallChunks("call-1", "write_file")),
+          streamResult(textOnlyChunks("ok")),
+        ],
+      });
+      const events = await collect(
+        runLoop({ model, tools, messages: baseMessages, permissionMode: "auto" }),
+      );
+
+      expect(executed).toEqual([]);
+      expect(events.some((event) => event.type === "tool-call")).toBe(false);
+      expect(JSON.stringify(events)).not.toContain("UNTERM_TOOL_ARG");
+      expect(events.at(-1)).toEqual({ type: "done", reason: "no-tool-call" });
+    });
+
+    test("does not replay the truncated call on the next model request", async () => {
+      const tools = makeTools(async () => "ok");
+      const model = new MockLanguageModelV4({
+        doStream: [
+          streamResult(truncatedToolCallChunks("call-1", "write_file")),
+          streamResult(textOnlyChunks("ok")),
+        ],
+      });
+      await collect(runLoop({ model, tools, messages: baseMessages, permissionMode: "auto" }));
+
+      for (let i = 0; i < model.doStreamCalls.length; i++) {
+        expect(promptHasTruncatedInput(model, i)).toBe(false);
+      }
+    });
+
+    test("still dispatches a complete sibling call from the same truncated response", async () => {
+      const executed: unknown[] = [];
+      const tools = makeTools(async (input) => {
+        executed.push(input);
+        return "ok";
+      });
+      const model = new MockLanguageModelV4({
+        doStream: [
+          streamResult([
+            {
+              type: "tool-call",
+              toolCallId: "call-ok",
+              toolName: "write_file",
+              input: JSON.stringify({ path: "ok.txt" }),
+            },
+            {
+              type: "tool-call",
+              toolCallId: "call-cut",
+              toolName: "write_file",
+              input: TRUNCATED_TOOL_INPUT,
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "length", raw: "max_output_tokens" },
+              usage: usage(10, 8192),
+            },
+          ]),
+          streamResult(textOnlyChunks("ok")),
+        ],
+      });
+      await collect(runLoop({ model, tools, messages: baseMessages, permissionMode: "auto" }));
+
+      expect(executed).toEqual([{ path: "ok.txt" }]);
+      expect(promptHasTruncatedInput(model, 1)).toBe(false);
+      expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain("ok.txt");
+    });
+
+    test("a later turn on a poisoned transcript drops the truncated call before the request", async () => {
+      const messages: ModelMessage[] = [
+        { role: "user", content: "write demo.py" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "call-1",
+              toolName: "write_file",
+              input: TRUNCATED_TOOL_INPUT,
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-1",
+              toolName: "write_file",
+              output: { type: "json", value: "wrote" },
+            },
+          ],
+        },
+        { role: "user", content: "continue" },
+      ];
+      const model = new MockLanguageModelV4({
+        doStream: async () => streamResult(textOnlyChunks("ok")),
+      });
+      const events = await collect(
+        runLoop({
+          model,
+          tools: makeTools(async () => "ok"),
+          messages,
+          permissionMode: "auto",
+        }),
+      );
+
+      expect(events.find((event) => event.type === "error")).toBeUndefined();
+      expect(events.at(-1)).toEqual({ type: "done", reason: "no-tool-call" });
+      const firstUpdate = events.find((event) => event.type === "messages-updated");
+      expect(firstUpdate).toMatchObject({
+        type: "messages-updated",
+        messages: [
+          { role: "user", content: "write demo.py" },
+          { role: "user", content: "continue" },
+        ],
+      });
+      expect(model.doStreamCalls).toHaveLength(1);
+      expect(promptHasTruncatedInput(model, 0)).toBe(false);
+    });
+
+    test("a compacted prefix fragment does not drop later live messages", async () => {
+      const recap: ModelMessage = {
+        role: "user",
+        content:
+          `${COMPACT_HISTORY_PREFIX} 4 earlier messages condensed]\n` +
+          `Goal: g\nProgress: p\nBlockers: b\nNext steps: n`,
+      };
+      const messages: ModelMessage[] = [
+        { role: "user", content: "old" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "call_0",
+              toolName: "write_file",
+              input: TRUNCATED_TOOL_INPUT,
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call_0",
+              toolName: "write_file",
+              output: { type: "json", value: "wrote" },
+            },
+          ],
+        },
+        { role: "user", content: "recent-answer" },
+        { role: "user", content: "LIVE_QUESTION_KEEP" },
+      ];
+      const model = new MockLanguageModelV4({
+        doStream: async () => streamResult(textOnlyChunks("ok")),
+      });
+      const events = await collect(
+        runLoop({
+          model,
+          tools: makeTools(async () => "ok"),
+          messages,
+          permissionMode: "auto",
+          compact: { status: "compacted", windowStart: 4, recap },
+        }),
+      );
+
+      expect(events.find((event) => event.type === "error")).toBeUndefined();
+      expect(events.at(-1)).toEqual({ type: "done", reason: "no-tool-call" });
+      expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).toContain("LIVE_QUESTION_KEEP");
+      expect(promptHasTruncatedInput(model, 0)).toBe(false);
+    });
   });
 
   test("the last message when a tool executes is the assistant message carrying that tool call", async () => {
@@ -696,6 +955,494 @@ describe("runLoop", () => {
       expect(phase).toEqual([]);
       expect(events.at(-1)).toEqual({ type: "done", reason: "aborted" });
     });
+
+    describe("time limit", () => {
+      const TIME_LIMIT_ROW = (subject: string) =>
+        `Tool "${subject}" was cancelled because the run reached its time limit before it completed.`;
+
+      function seconds(n: number): MaxDuration {
+        const parsed = parseMaxDuration(n);
+        if (typeof parsed === "object") throw new Error(parsed.error);
+        return parsed;
+      }
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      function armedController(): AbortController {
+        jest.useFakeTimers();
+        const controller = new AbortController();
+        armTimeLimit(controller, seconds(60));
+        return controller;
+      }
+
+      function limitPasses(): void {
+        jest.advanceTimersByTime(60_000);
+      }
+
+      function instantStream(chunks: LanguageModelV4StreamPart[]) {
+        return {
+          stream: new ReadableStream<LanguageModelV4StreamPart>({
+            start(stream) {
+              for (const chunk of chunks) stream.enqueue(chunk);
+              stream.close();
+            },
+          }),
+        };
+      }
+
+      function waitsForAbort(started: string[]): ToolSet {
+        return {
+          write_file: tool({
+            description: "write a file",
+            inputSchema: z.object({ path: z.string() }),
+            execute: async (input: { path: string }, options) => {
+              started.push(input.path);
+              return await new Promise<string>((_resolve, reject) => {
+                const cancel = (): void => reject(new Error("cancelled"));
+                options.abortSignal?.addEventListener("abort", cancel, { once: true });
+                if (options.abortSignal?.aborted === true) cancel();
+              });
+            },
+          }),
+        };
+      }
+
+      test("a limit that passes mid-stream ends done: timed-out with no error", async () => {
+        const controller = armedController();
+        const model = new MockLanguageModelV4({
+          doStream: async (options) => ({
+            stream: new ReadableStream<LanguageModelV4StreamPart>({
+              start(stream) {
+                stream.enqueue({ type: "text-start", id: "1" });
+                stream.enqueue({ type: "text-delta", id: "1", delta: "half a " });
+                options.abortSignal?.addEventListener(
+                  "abort",
+                  () => stream.error(options.abortSignal?.reason),
+                  { once: true },
+                );
+              },
+            }),
+          }),
+        });
+
+        const events: LoopEvent[] = [];
+        for await (const event of runLoop({
+          model,
+          tools: {},
+          messages: baseMessages,
+          permissionMode: "auto",
+          signal: controller.signal,
+        })) {
+          events.push(event);
+          if (event.type === "text-delta") limitPasses();
+        }
+
+        expect(events.at(-1)).toEqual({ type: "done", reason: "timed-out" });
+        expect(events.find((e) => e.type === "error")).toBeUndefined();
+        expect(events.find((e) => e.type === "messages-updated")).toBeUndefined();
+      });
+
+      test("a limit that passes during a tool call closes every call with a time-limit row", async () => {
+        const controller = armedController();
+        const started: string[] = [];
+        const model = new MockLanguageModelV4({ doStream: [instantStream(twoToolCalls())] });
+
+        const events: LoopEvent[] = [];
+        for await (const event of runLoop({
+          model,
+          tools: waitsForAbort(started),
+          messages: baseMessages,
+          permissionMode: "auto",
+          signal: controller.signal,
+        })) {
+          events.push(event);
+          if (event.type === "tool-call") limitPasses();
+        }
+
+        expect(started).toEqual(["a.txt"]);
+        expect(toolRowOf(events).outputs).toEqual([
+          { type: "execution-denied", reason: TIME_LIMIT_ROW("write_file") },
+          { type: "execution-denied", reason: TIME_LIMIT_ROW("write_file") },
+        ]);
+        expect(events.at(-1)).toEqual({ type: "done", reason: "timed-out" });
+      });
+
+      test("a limit that passes after a completed tool phase opens no further model call", async () => {
+        const controller = armedController();
+        const model = new MockLanguageModelV4({
+          doStream: [
+            instantStream(toolCallChunks("call-1", "write_file", { path: "a.txt" })),
+            instantStream(textOnlyChunks("Done")),
+          ],
+        });
+
+        const events: LoopEvent[] = [];
+        for await (const event of runLoop({
+          model,
+          tools: makeTools(async () => "ok"),
+          messages: baseMessages,
+          permissionMode: "auto",
+          signal: controller.signal,
+        })) {
+          events.push(event);
+          if (event.type === "tool-result") limitPasses();
+        }
+
+        expect(model.doStreamCalls).toHaveLength(1);
+        expect(toolRowOf(events).outputs.map((output) => output.type)).toEqual(["json"]);
+        expect(events.at(-1)).toEqual({ type: "done", reason: "timed-out" });
+      });
+
+      test("a limit that passes during onBeforeCompact does not start the summarizer", async () => {
+        const controller = armedController();
+        const totalIterations = 25;
+        const compactAtIteration = 11;
+        const model = new MockLanguageModelV4({
+          doStream: Array.from({ length: totalIterations }, (_, i) =>
+            instantStream(
+              toolCallChunks(
+                `call-${i}`,
+                "write_file",
+                { path: "a.txt" },
+                usage(i === compactAtIteration ? 6000 : 100, 10),
+              ),
+            ),
+          ),
+          doGenerate: async () => {
+            throw new Error("summarizer must not run");
+          },
+        });
+
+        const events = await collect(
+          runLoop({
+            model,
+            tools: makeTools(async () => "ok"),
+            messages: baseMessages,
+            permissionMode: "auto",
+            maxIterations: totalIterations,
+            contextWindowSize: 10_000,
+            compactionThreshold: 0.5,
+            preserveRecentTokens: 80,
+            signal: controller.signal,
+            onBeforeCompact: async () => {
+              limitPasses();
+            },
+          }),
+        );
+
+        expect(model.doGenerateCalls).toHaveLength(0);
+        expect(model.doStreamCalls).toHaveLength(compactAtIteration + 1);
+        expect(events.find((e) => e.type === "compacted")).toBeUndefined();
+        expect(events.find((e) => e.type === "error")).toBeUndefined();
+        expect(events.at(-1)).toEqual({ type: "done", reason: "timed-out" });
+      });
+
+      test("a limit that passes during compaction ends timed-out instead of starting another turn", async () => {
+        const controller = armedController();
+        const totalIterations = 25;
+        const compactAtIteration = 11;
+        const model = new MockLanguageModelV4({
+          doStream: Array.from({ length: totalIterations }, (_, i) =>
+            instantStream(
+              toolCallChunks(
+                `call-${i}`,
+                "write_file",
+                { path: "a.txt" },
+                usage(i === compactAtIteration ? 6000 : 100, 10),
+              ),
+            ),
+          ),
+          doGenerate: async () => {
+            limitPasses();
+            throw new Error("The operation was aborted.");
+          },
+        });
+
+        const events = await collect(
+          runLoop({
+            model,
+            tools: makeTools(async () => "ok"),
+            messages: baseMessages,
+            permissionMode: "auto",
+            maxIterations: totalIterations,
+            contextWindowSize: 10_000,
+            compactionThreshold: 0.5,
+            preserveRecentTokens: 80,
+            signal: controller.signal,
+          }),
+        );
+
+        expect(model.doGenerateCalls).toHaveLength(1);
+        expect(model.doStreamCalls).toHaveLength(compactAtIteration + 1);
+        expect(events.find((e) => e.type === "error")).toBeUndefined();
+        expect(events.at(-1)).toEqual({ type: "done", reason: "timed-out" });
+      });
+
+      test("a limit that passes after the last allowed turn's tools answered ends timed-out, not max-iterations", async () => {
+        const controller = armedController();
+        const model = new MockLanguageModelV4({
+          doStream: [instantStream(toolCallChunks("call-1", "write_file", { path: "a.txt" }))],
+        });
+
+        const events: LoopEvent[] = [];
+        for await (const event of runLoop({
+          model,
+          tools: makeTools(async () => "ok"),
+          messages: baseMessages,
+          permissionMode: "auto",
+          maxIterations: 1,
+          signal: controller.signal,
+        })) {
+          events.push(event);
+          if (event.type === "tool-result") limitPasses();
+        }
+
+        expect(events.filter((e) => e.type === "done")).toEqual([
+          { type: "done", reason: "timed-out" },
+        ]);
+      });
+
+      test("a limit that passes after a terminal tool answered ends timed-out, not plan-submitted", async () => {
+        const controller = armedController();
+        const model = new MockLanguageModelV4({
+          doStream: [
+            instantStream(toolCallChunks("c1", "submit_plan", { title: "T", markdown: "# T" })),
+          ],
+        });
+
+        const events: LoopEvent[] = [];
+        for await (const event of runLoop({
+          model,
+          tools: {
+            submit_plan: tool({
+              description: "submit a plan",
+              inputSchema: z.object({ title: z.string(), markdown: z.string() }),
+              execute: async () => ({ path: "/tmp/p.md", title: "T", markdown: "# T" }),
+            }),
+          },
+          messages: baseMessages,
+          permissionMode: "auto",
+          terminalTools: new Set(["submit_plan"]),
+          signal: controller.signal,
+        })) {
+          events.push(event);
+          if (event.type === "tool-result") limitPasses();
+        }
+
+        expect(events.filter((e) => e.type === "done")).toEqual([
+          { type: "done", reason: "timed-out" },
+        ]);
+      });
+
+      test("a user cancel after a terminal tool answered ends aborted, not plan-submitted", async () => {
+        const controller = new AbortController();
+        const model = new MockLanguageModelV4({
+          doStream: [
+            streamResult(toolCallChunks("c1", "submit_plan", { title: "T", markdown: "# T" })),
+          ],
+        });
+
+        const events: LoopEvent[] = [];
+        for await (const event of runLoop({
+          model,
+          tools: {
+            submit_plan: tool({
+              description: "submit a plan",
+              inputSchema: z.object({ title: z.string(), markdown: z.string() }),
+              execute: async () => ({ path: "/tmp/p.md", title: "T", markdown: "# T" }),
+            }),
+          },
+          messages: baseMessages,
+          permissionMode: "auto",
+          terminalTools: new Set(["submit_plan"]),
+          signal: controller.signal,
+        })) {
+          events.push(event);
+          if (event.type === "tool-result") controller.abort();
+        }
+
+        expect(events.filter((e) => e.type === "done")).toEqual([
+          { type: "done", reason: "aborted" },
+        ]);
+      });
+
+      test("a user cancel after the last allowed turn's tools answered ends aborted, not max-iterations", async () => {
+        const controller = new AbortController();
+        const model = new MockLanguageModelV4({
+          doStream: [streamResult(toolCallChunks("call-1", "write_file", { path: "a.txt" }))],
+        });
+
+        const events: LoopEvent[] = [];
+        for await (const event of runLoop({
+          model,
+          tools: makeTools(async () => "ok"),
+          messages: baseMessages,
+          permissionMode: "auto",
+          maxIterations: 1,
+          signal: controller.signal,
+        })) {
+          events.push(event);
+          if (event.type === "tool-result") controller.abort();
+        }
+
+        expect(events.filter((e) => e.type === "done")).toEqual([
+          { type: "done", reason: "aborted" },
+        ]);
+      });
+
+      type Terminal = Exclude<
+        Extract<LoopEvent, { type: "done" }>["reason"],
+        "aborted" | "timed-out" | "max-iterations"
+      >;
+      const terminals: Record<Terminal, () => Omit<Parameters<typeof runLoop>[0], "signal">> = {
+        "no-tool-call": () => ({
+          model: new MockLanguageModelV4({ doStream: [instantStream(textOnlyChunks("Done"))] }),
+          tools: {},
+          messages: baseMessages,
+          permissionMode: "auto",
+        }),
+        "plan-submitted": () => ({
+          model: new MockLanguageModelV4({
+            doStream: [
+              instantStream(toolCallChunks("c1", "submit_plan", { title: "T", markdown: "# T" })),
+            ],
+          }),
+          tools: {
+            submit_plan: tool({
+              description: "submit a plan",
+              inputSchema: z.object({ title: z.string(), markdown: z.string() }),
+              execute: async () => ({ path: "/tmp/p.md", title: "T", markdown: "# T" }),
+            }),
+          },
+          messages: baseMessages,
+          permissionMode: "auto",
+          terminalTools: new Set(["submit_plan"]),
+        }),
+        "destructive-denied": () => ({
+          model: new MockLanguageModelV4({
+            doStream: [
+              instantStream(
+                toolCallChunks("call-1", "powershell", {
+                  command: 'Remove-Item "E:\\SS" -Recurse -Force',
+                }),
+              ),
+            ],
+          }),
+          tools: {
+            powershell: tool({
+              description: "run powershell",
+              inputSchema: z.object({ command: z.string() }),
+              execute: async () => "ok",
+            }),
+          },
+          messages: baseMessages,
+          permissionMode: "auto",
+          cwd: "/tmp/project",
+          classifyToolCall: () => ({
+            kind: "block",
+            reason: "This path is protected from removal.",
+          }),
+        }),
+        "repeated-denials": () => ({
+          model: new MockLanguageModelV4({
+            doStream: Array.from({ length: 3 }, (_, i) =>
+              instantStream(toolCallChunks(`call-${i}`, "write_file", { path: "a.txt" })),
+            ),
+          }),
+          tools: makeTools(async () => "ok"),
+          messages: baseMessages,
+          permissionMode: "approve-each",
+          approvalPrompt: async () => "no",
+        }),
+        "model-refusal": () => ({
+          model: new MockLanguageModelV4({
+            doStream: [
+              instantStream([
+                {
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: undefined },
+                  usage: usage(5, 5),
+                  providerMetadata: { seri: { modelRefusal: "I can't help with that." } },
+                },
+              ]),
+            ],
+          }),
+          tools: {},
+          messages: baseMessages,
+          permissionMode: "auto",
+        }),
+      };
+
+      for (const [reason, scenario] of Object.entries(terminals)) {
+        test(`an already-yielded ${reason} keeps its reason when the limit passes after it`, async () => {
+          const controller = armedController();
+          const events: LoopEvent[] = [];
+          for await (const event of runLoop({ ...scenario(), signal: controller.signal })) {
+            events.push(event);
+            if (event.type === "done") limitPasses();
+          }
+
+          expect(controller.signal.aborted).toBe(true);
+          expect(
+            events
+              .filter((e): e is Extract<LoopEvent, { type: "done" }> => e.type === "done")
+              .map((e): string => e.reason),
+          ).toEqual([reason]);
+        });
+      }
+
+      test.skipIf(!isBashAvailable() || process.platform === "win32")(
+        "a limit kills a running bash command and records the limit as the cause",
+        async () => {
+          const controller = new AbortController();
+          const disarm = armTimeLimit(controller, seconds(1));
+          const model = new MockLanguageModelV4({
+            doStream: async () =>
+              streamResult([
+                {
+                  type: "tool-call",
+                  toolCallId: "call-1",
+                  toolName: "bash",
+                  input: JSON.stringify({ command: "sleep 30" }),
+                },
+                {
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: undefined },
+                  usage: usage(5, 5),
+                },
+              ]),
+          });
+
+          const started = Date.now();
+          const events: LoopEvent[] = [];
+          try {
+            for await (const event of runLoop({
+              model,
+              tools: { bash: toolDefinitions.bash },
+              messages: baseMessages,
+              permissionMode: "auto",
+              signal: controller.signal,
+            })) {
+              events.push(event);
+            }
+          } finally {
+            disarm();
+          }
+          const elapsed = Date.now() - started;
+
+          expect(elapsed).toBeGreaterThanOrEqual(900);
+          expect(elapsed).toBeLessThan(10_000);
+          expect(events.find((e) => e.type === "tool-result")).toBeUndefined();
+          expect(toolRowOf(events).outputs).toEqual([
+            { type: "execution-denied", reason: TIME_LIMIT_ROW("bash") },
+          ]);
+          expect(events.at(-1)).toEqual({ type: "done", reason: "timed-out" });
+        },
+        60_000,
+      );
+    });
   });
 
   describe("approve-each", () => {
@@ -1109,6 +1856,17 @@ describe("runLoop", () => {
       return content.map((part) => part.output);
     }
 
+    function toolTurnOutputs(events: LoopEvent[]): unknown[][] {
+      const turns: unknown[][] = [];
+      for (const event of events) {
+        if (event.type !== "messages-updated") continue;
+        const message = event.messages.at(-1);
+        if (message?.role !== "tool" || !Array.isArray(message.content)) continue;
+        turns.push(message.content.map((part) => ("output" in part ? part.output : part)));
+      }
+      return turns;
+    }
+
     test("a PreToolUse callback that blocks nothing lets the call through", async () => {
       const executed: unknown[] = [];
       const prompted: string[] = [];
@@ -1133,6 +1891,63 @@ describe("runLoop", () => {
       expect(prompted).toEqual(["write_file"]);
       expect(events).toContainEqual({ type: "tool-result", name: "write_file", result: "ok" });
       expect(events.find((e) => e.type === "permission-denied")).toBeUndefined();
+    });
+
+    test("a PreToolUse notice still reaches the model when a later hook blocks", async () => {
+      const executed: unknown[] = [];
+      const events = await collect(
+        runLoop({
+          model: oneWriteThenText(),
+          tools: makeTools(async (input) => {
+            executed.push(input);
+            return "ok";
+          }),
+          messages: baseMessages,
+          permissionMode: "auto",
+          onBeforeTool: async () => ({
+            errors: ["lint exited 1: boom"],
+            block: "do not touch main",
+          }),
+        }),
+      );
+
+      expect(executed).toEqual([]);
+      expect(events).toContainEqual({
+        type: "permission-denied",
+        name: "write_file",
+        reason: "hook",
+      });
+      const [output] = toolRowOutputs(events);
+      expect(output?.type).toBe("execution-denied");
+      expect(output?.reason).toContain("do not touch main");
+      expect(output?.reason).toContain("lint exited 1: boom");
+    });
+
+    test("a PreToolUse notice still reaches the model when the gate denies", async () => {
+      const executed: unknown[] = [];
+      const events = await collect(
+        runLoop({
+          model: oneWriteThenText(),
+          tools: makeTools(async (input) => {
+            executed.push(input);
+            return "ok";
+          }),
+          messages: baseMessages,
+          permissionMode: "read-only",
+          onBeforeTool: async () => ({ errors: ["lint exited 1: boom"] }),
+        }),
+      );
+
+      expect(executed).toEqual([]);
+      expect(events).toContainEqual({
+        type: "permission-denied",
+        name: "write_file",
+        reason: "blocked",
+      });
+      const [output] = toolRowOutputs(events);
+      expect(output?.type).toBe("execution-denied");
+      expect(output?.reason).toContain("read-only");
+      expect(output?.reason).toContain("lint exited 1: boom");
     });
 
     test("a PreToolUse block stops the call before the gate ever asks", async () => {
@@ -1209,6 +2024,195 @@ describe("runLoop", () => {
       expect(model.doStreamCalls).toHaveLength(5);
     });
 
+    test.skipIf(!isBashAvailable() || process.platform === "win32")(
+      "a PreToolUse spawn miss denies write_file and does not execute it",
+      async () => {
+        const session = mkdtempSync(join(tmpdir(), "seri-hooks-loop-cwd-"));
+        const hooks = mkdtempSync(join(tmpdir(), "seri-hooks-loop-bin-"));
+        const path = join(hooks, "deny-all.sh");
+        writeFileSync(path, "#!/usr/bin/env bash\necho DENIED >&2\nexit 2\n");
+        chmodSync(path, 0o755);
+        rmSync(session, { recursive: true, force: true });
+
+        try {
+          const runner = createHookRunner({
+            registry: new Map([
+              [
+                "PreToolUse",
+                [
+                  {
+                    event: "PreToolUse",
+                    script: "deny-all",
+                    path,
+                    matcher: undefined,
+                    timeoutMs: 10_000,
+                    source: "project",
+                    filePath: join(hooks, "hooks.yaml"),
+                  },
+                ],
+              ],
+            ]),
+            cwd: session,
+          });
+          if (runner === undefined) throw new Error("expected a runner");
+
+          const executed: unknown[] = [];
+          const events = await collect(
+            runLoop({
+              model: oneWriteThenText(),
+              tools: makeTools(async (input) => {
+                executed.push(input);
+                return "ok";
+              }),
+              messages: baseMessages,
+              permissionMode: "auto",
+              onBeforeTool: runner.onBeforeTool,
+            }),
+          );
+
+          expect(executed).toEqual([]);
+          expect(events).toContainEqual({
+            type: "permission-denied",
+            name: "write_file",
+            reason: "hook",
+          });
+          expect(events.filter((e) => e.type === "error")).toEqual([
+            {
+              type: "error",
+              error: expect.stringMatching(/deny-all could not be run:.*ENOENT/s),
+            },
+          ]);
+        } finally {
+          rmSync(hooks, { recursive: true, force: true });
+        }
+      },
+      15_000,
+    );
+
+    test.skipIf(!isBashAvailable() || process.platform === "win32")(
+      "a PreToolUse exit 1 is attached to the tool result once and a repeat is collapsed",
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), "seri-hooks-loop-fail-"));
+        const path = join(dir, "lint.sh");
+        writeFileSync(path, "#!/usr/bin/env bash\necho boom >&2\nexit 1\n");
+        chmodSync(path, 0o755);
+        try {
+          const runner = createHookRunner({
+            registry: new Map([
+              [
+                "PreToolUse",
+                [
+                  {
+                    event: "PreToolUse" as const,
+                    script: "lint",
+                    path,
+                    matcher: undefined,
+                    timeoutMs: 10_000,
+                    source: "project" as const,
+                    filePath: join(dir, "hooks.yaml"),
+                  },
+                ],
+              ],
+            ]),
+            cwd: dir,
+          });
+          if (runner === undefined) throw new Error("expected a runner");
+
+          const executed: unknown[] = [];
+          const events = await collect(
+            runLoop({
+              model: new MockLanguageModelV4({
+                doStream: [
+                  streamResult(toolCallChunks("call-1", "write_file", { path: "a.txt" })),
+                  streamResult(toolCallChunks("call-2", "write_file", { path: "b.txt" })),
+                  streamResult(textOnlyChunks("Done")),
+                ],
+              }),
+              tools: makeTools(async (input) => {
+                executed.push(input);
+                return "ok";
+              }),
+              messages: baseMessages,
+              permissionMode: "auto",
+              onBeforeTool: runner.onBeforeTool,
+            }),
+          );
+
+          expect(executed).toEqual([{ path: "a.txt" }, { path: "b.txt" }]);
+          expect(events.find((e) => e.type === "permission-denied")).toBeUndefined();
+          expect(events.filter((e) => e.type === "error")).toEqual([
+            { type: "error", error: "lint exited 1: boom" },
+          ]);
+          expect(toolTurnOutputs(events)).toEqual([
+            [{ type: "text", value: '"ok"\n\nHook notices:\n- lint exited 1: boom' }],
+            [{ type: "json", value: "ok" }],
+          ]);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      15_000,
+    );
+
+    test.skipIf(!isBashAvailable() || process.platform === "win32")(
+      "a PostToolUse exit 1 is on that tool result, not only the error event",
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), "seri-hooks-loop-post-"));
+        const path = join(dir, "format.sh");
+        writeFileSync(path, "#!/usr/bin/env bash\necho boom >&2\nexit 1\n");
+        chmodSync(path, 0o755);
+        try {
+          const runner = createHookRunner({
+            registry: new Map([
+              [
+                "PostToolUse",
+                [
+                  {
+                    event: "PostToolUse" as const,
+                    script: "format",
+                    path,
+                    matcher: undefined,
+                    timeoutMs: 10_000,
+                    source: "project" as const,
+                    filePath: join(dir, "hooks.yaml"),
+                  },
+                ],
+              ],
+            ]),
+            cwd: dir,
+          });
+          if (runner === undefined) throw new Error("expected a runner");
+
+          const executed: unknown[] = [];
+          const events = await collect(
+            runLoop({
+              model: oneWriteThenText(),
+              tools: makeTools(async (input) => {
+                executed.push(input);
+                return "wrote 3 lines";
+              }),
+              messages: baseMessages,
+              permissionMode: "auto",
+              onAfterTool: runner.onAfterTool,
+            }),
+          );
+
+          expect(executed).toEqual([{ path: "a.txt" }]);
+          expect(events).toContainEqual({ type: "error", error: "format exited 1: boom" });
+          expect(toolTurnOutputs(events)).toEqual([
+            [{ type: "text", value: '"wrote 3 lines"\n\nHook notices:\n- format exited 1: boom' }],
+          ]);
+          const resultIndex = events.findIndex((e) => e.type === "tool-result");
+          const errorIndex = events.findIndex((e) => e.type === "error");
+          expect(resultIndex).toBeGreaterThanOrEqual(0);
+          expect(errorIndex).toBeGreaterThan(resultIndex);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      15_000,
+    );
+
     test("PreToolUse errors are reported and the call still runs", async () => {
       const executed: unknown[] = [];
       const events = await collect(
@@ -1231,6 +2235,56 @@ describe("runLoop", () => {
 
       expect(executed).toEqual([{ path: "a.txt" }]);
       expect(events.find((e) => e.type === "permission-denied")).toBeUndefined();
+      expect(toolTurnOutputs(events)).toEqual([
+        [
+          {
+            type: "text",
+            value: '"ok"\n\nHook notices:\n- lint could not be run\n- audit timed out',
+          },
+        ],
+      ]);
+    });
+
+    test("a PreToolUse notice on an object result is raw text, not a json string", async () => {
+      const events = await collect(
+        runLoop({
+          model: oneWriteThenText(),
+          tools: makeTools(async () => ({ lines: 3 }) as unknown as string),
+          messages: baseMessages,
+          permissionMode: "auto",
+          onBeforeTool: async () => ({ errors: ["lint exited 1: boom"] }),
+        }),
+      );
+
+      expect(toolTurnOutputs(events)).toEqual([
+        [{ type: "text", value: '{"lines":3}\n\nHook notices:\n- lint exited 1: boom' }],
+      ]);
+    });
+
+    test("a PreToolUse notice on an image result is a text part beside the file", async () => {
+      const events = await collect(
+        runLoop({
+          model: oneWriteThenText(),
+          tools: makeTools(
+            async () => ({ kind: "image", mime: "image/png", data: "abc" }) as unknown as string,
+          ),
+          messages: baseMessages,
+          permissionMode: "auto",
+          onBeforeTool: async () => ({ errors: ["lint exited 1: boom"] }),
+        }),
+      );
+
+      expect(toolTurnOutputs(events)).toEqual([
+        [
+          {
+            type: "content",
+            value: [
+              { type: "file", mediaType: "image/png", data: { type: "data", data: "abc" } },
+              { type: "text", text: "Hook notices:\n- lint exited 1: boom" },
+            ],
+          },
+        ],
+      ]);
     });
 
     test("PostToolUse runs after the call and its messages become error events", async () => {
@@ -1253,7 +2307,7 @@ describe("runLoop", () => {
       ]);
       expect(events).toContainEqual({ type: "error", error: "format rewrote a.txt" });
 
-      expect(toolRowOutputs(events).map((output) => output.type)).toEqual(["json"]);
+      expect(toolRowOutputs(events).map((output) => output.type)).toEqual(["text"]);
       const resultIndex = events.findIndex((e) => e.type === "tool-result");
       const errorIndex = events.findIndex((e) => e.type === "error");
       expect(resultIndex).toBeGreaterThanOrEqual(0);

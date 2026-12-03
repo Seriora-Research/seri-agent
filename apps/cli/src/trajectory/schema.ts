@@ -1,4 +1,5 @@
 import type { LanguageModelUsage } from "ai";
+import type { StopReason } from "../loop/timeLimit";
 import type { CostReport } from "../provider/cost";
 import type { SamplingRecord } from "../provider/sampling";
 import type { CheckOutcome } from "../verify/outcome";
@@ -53,8 +54,15 @@ export type TrajectoryKind =
     }
   | {
       kind: "done";
-      reason: "no-tool-call" | "max-iterations" | "aborted" | "repeated-denials" | "plan-submitted";
+      reason:
+        | "no-tool-call"
+        | "max-iterations"
+        | StopReason
+        | "repeated-denials"
+        | "destructive-denied"
+        | "plan-submitted";
     }
+  | { kind: "done"; reason: "model-refusal"; text: string }
   | { kind: "error"; error: string; errorElided?: Elision }
   | { kind: "retry"; attempt: number }
   | { kind: "tool_allowed"; name: string }

@@ -1,4 +1,11 @@
-export type ModelProvider = "groq" | "openrouter" | "anthropic" | "openai" | "google" | "xai";
+export type ModelProvider =
+  | "groq"
+  | "openrouter"
+  | "anthropic"
+  | "openai"
+  | "google"
+  | "xai"
+  | "vercel";
 
 export type ReasoningOption =
   | { type: "effort"; values: string[] }
@@ -16,6 +23,7 @@ export type ModelCatalogEntry = {
   toolCall: boolean;
   reasoning: boolean;
   reasoningOptions?: ReasoningOption[];
+  acceptsImageInput?: boolean;
 
   pricing:
     | {

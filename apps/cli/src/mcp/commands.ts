@@ -1,11 +1,11 @@
 import { join, relative } from "node:path";
 import { getMcpDir } from "../config/paths";
-import { messageOf } from "../errors";
 import type { ExtensionSource } from "../extensions/discovery";
 import { truncate } from "../truncate";
 import { clearMcpServerAuth } from "./authStore";
 import type { McpClients, McpServerStatus } from "./client";
 import { mcpServerStatus } from "./client";
+import { McpEndpoint, mcpLine } from "./endpoint";
 import type { McpLoginResult } from "./login";
 import {
   addServerToFile,
@@ -102,6 +102,11 @@ export function mcpPanelRows(
   return rows;
 }
 
+export function mcpTrustWord(entry: McpEntry, status: McpServerStatus): string {
+  if (entry.catalog === undefined && status.state === "idle") return "pending review";
+  return mcpStatusWord(status);
+}
+
 function listLines(registry: McpRegistry, clients: McpClients): string[] {
   if (registry.size === 0) {
     return ["No MCP servers configured. Add one with /mcp add <name> <url>."];
@@ -109,7 +114,7 @@ function listLines(registry: McpRegistry, clients: McpClients): string[] {
   const lines: string[] = [];
   for (const [scope, entries] of groupOrder([...registry.values()])) {
     for (const entry of entries) {
-      const word = mcpStatusWord(mcpServerStatus(clients, entry.spec.name));
+      const word = mcpTrustWord(entry, mcpServerStatus(clients, entry.spec.name));
       const toolCount = entry.catalog?.tools.length;
       const toolsPart =
         toolCount === undefined ? "" : `, ${toolCount} tool${toolCount === 1 ? "" : "s"} cached`;
@@ -132,28 +137,26 @@ function addResult(
       ],
     };
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(url ?? "");
-  } catch {
-    return { lines: [`"${url ?? ""}" is not a valid URL.`] };
+  const endpoint = McpEndpoint.tryParse(url ?? "");
+  if (endpoint === undefined) {
+    return { lines: [mcpLine`"${url ?? ""}" is not a valid URL.`] };
   }
-  if (parsed.protocol !== "https:") {
-    return { lines: [`"${url}" must be an https URL.`] };
+  if (endpoint.protocol !== "https:") {
+    return { lines: [mcpLine`"${url ?? ""}" must be an https URL.`] };
   }
 
   const filePath = join(getMcpDir(deps.configDir), SERVERS_FILENAME);
   try {
-    addServerToFile(filePath, { name, url: url as string, headers: {} });
+    addServerToFile(filePath, { name, url: endpoint.wireHref(), headers: {} });
   } catch (err) {
-    return { lines: [messageOf(err)] };
+    return { lines: [mcpLine`${err}`] };
   }
 
   return {
     lines: [`Added "${name}". Connect it from /mcp to preview and trust its tools.`],
     change: {
       kind: "added",
-      entry: { spec: { name, url: url as string, headers: {}, source: "user", filePath } },
+      entry: { spec: { name, url: endpoint, headers: {}, source: "user", filePath } },
     },
   };
 }
@@ -170,7 +173,7 @@ function removeResult(
   try {
     removed = removeServerFromFile(entry.spec.filePath, name);
   } catch (err) {
-    return { lines: [messageOf(err)] };
+    return { lines: [mcpLine`${err}`] };
   }
   if (!removed) return { lines: [`No MCP server named "${name}".`] };
 

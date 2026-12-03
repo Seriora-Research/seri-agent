@@ -148,7 +148,9 @@ export function createTrajectoryWriter(opts: WriterOpts): TrajectoryWriter {
     if (
       event.type === "text-delta" ||
       event.type === "reasoning-delta" ||
-      event.type === "messages-updated"
+      event.type === "messages-updated" ||
+      event.type === "compaction-held" ||
+      event.type === "message-trimmed"
     ) {
       return;
     }
@@ -233,7 +235,12 @@ export function createTrajectoryWriter(opts: WriterOpts): TrajectoryWriter {
       return;
     }
     if (event.type === "done") {
-      writeRecord({ kind: "done", reason: event.reason }, actor);
+      writeRecord(
+        event.reason === "model-refusal"
+          ? { kind: "done", reason: event.reason, text: event.text }
+          : { kind: "done", reason: event.reason },
+        actor,
+      );
       return;
     }
     if (event.type === "error") {
@@ -248,7 +255,10 @@ export function createTrajectoryWriter(opts: WriterOpts): TrajectoryWriter {
       );
       const status = classifyEditError(event.error);
       if (status !== "error") writeRecord({ kind: "edit_outcome", status }, actor);
+      return;
     }
+    const _unhandled: never = event;
+    void _unhandled;
   }
 
   return {

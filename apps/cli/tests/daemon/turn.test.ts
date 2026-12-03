@@ -8,8 +8,10 @@ import type { CliDeps } from "../../src/cli";
 import { createAttendedExecuteTurn } from "../../src/daemon/turn";
 import * as mcpClient from "../../src/mcp/client";
 import { callMcpTool, type McpClientHandle, type McpClients } from "../../src/mcp/client";
+import { McpEndpoint } from "../../src/mcp/endpoint";
 import type { McpServerSpec } from "../../src/mcp/types";
 import { SessionDatabase } from "../../src/session/database";
+import { ToolSpawnEnv } from "../../src/tools/toolSpawnEnv";
 import { fakeRunLoop } from "../cli/fakeRunLoop";
 import { streamResult, textOnlyChunks } from "../loop/fixtures";
 
@@ -33,9 +35,11 @@ function macrotick(): Promise<void> {
 }
 
 function spec(): McpServerSpec {
+  const url = McpEndpoint.tryParse("https://127.0.0.1:1/mcp");
+  if (url === undefined) throw new Error("expected the test url to parse");
   return {
     name: "ghost",
-    url: "https://127.0.0.1:1/mcp",
+    url,
     headers: {},
     source: "project",
     filePath: "x",
@@ -71,15 +75,21 @@ function openDatabase(configDir: string): SessionDatabase {
   return database;
 }
 
-function instrumentPools() {
+function instrumentPools(closeDelayMs = 0) {
   const pools: McpClients[] = [];
   let closeCalls = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
   const realCreate = mcpClient.createMcpClients;
   const createSpy = spyOn(mcpClient, "createMcpClients").mockImplementation(() => {
     const handle: McpClientHandle = {
       listTools: async () => [{ name: "web_search", description: "", inputSchema: {} }],
       callTool: async () => "",
       close: async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        if (closeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, closeDelayMs));
+        inFlight--;
         closeCalls++;
       },
     };
@@ -91,6 +101,7 @@ function instrumentPools() {
   return {
     pools,
     closeCount: () => closeCalls,
+    maxInFlight: () => maxInFlight,
   };
 }
 
@@ -143,6 +154,7 @@ function startTurn(
     sessionId,
     task: "hi",
     cwd,
+    env: ToolSpawnEnv.inherited,
     permissionMode: "approve-each",
     signal: new AbortController().signal,
     emitLoop: () => {},
@@ -166,14 +178,12 @@ describe("createAttendedExecuteTurn mcp clients", () => {
     const { execute, sessionId, cwd } = setupExecute(dialThenDone);
     expect((await startTurn(execute, sessionId, cwd, "turn-1")).exitCode).toBe(0);
     expect(closesSeenWhileRunning).toBe(0);
-
-    await macrotick();
     expect(closeCount()).toBe(1);
     expect(pools[0]?.handles.size).toBe(0);
   });
 
   test("closes a dialled handle on every attended turn", async () => {
-    const { pools, closeCount } = instrumentPools();
+    const { pools, closeCount, maxInFlight } = instrumentPools(40);
     const { fake } = fakeRunLoop([{ type: "done", reason: "no-tool-call" }]);
     async function* dialThenDone(opts: Parameters<typeof fake>[0]) {
       const pool = pools.at(-1);
@@ -184,10 +194,10 @@ describe("createAttendedExecuteTurn mcp clients", () => {
     const { execute, sessionId, cwd } = setupExecute(dialThenDone);
     expect((await startTurn(execute, sessionId, cwd, "turn-1")).exitCode).toBe(0);
     expect((await startTurn(execute, sessionId, cwd, "turn-2")).exitCode).toBe(0);
-    await macrotick();
     expect(pools).toHaveLength(2);
     expect(pools[0]).not.toBe(pools[1]);
     expect(closeCount()).toBe(2);
+    expect(maxInFlight()).toBe(1);
     expect(pools[0]?.handles.size).toBe(0);
     expect(pools[1]?.handles.size).toBe(0);
   });
@@ -203,7 +213,6 @@ describe("createAttendedExecuteTurn mcp clients", () => {
     }
     const { execute, sessionId, cwd } = setupExecute(dialThenThrow);
     await expect(startTurn(execute, sessionId, cwd, "turn-1")).rejects.toThrow("boom");
-    await macrotick();
     expect(closeCount()).toBe(1);
     expect(pools[0]?.handles.size).toBe(0);
   });

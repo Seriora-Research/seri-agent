@@ -1,10 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../../package.json";
 import { run } from "../../src/cli";
-import { getBaseConfigDir, getConfigDir, setProfileOverride } from "../../src/config/paths";
+import {
+  getBaseConfigDir,
+  getConfigDir,
+  getDaemonDescriptorPath,
+  profileDir,
+  setProfileOverride,
+} from "../../src/config/paths";
 import { writeDaemonDescriptor } from "../../src/daemon/descriptor";
 import { DATABASE_FILENAME } from "../../src/session/database";
 import { listSessionIds } from "../../src/session/session";
@@ -107,6 +113,7 @@ describe("run (argv and usage errors)", () => {
   afterEach(() => {
     restoreEnv("GROQ_API_KEY", originalKey);
     restoreEnv("HOME", originalHome);
+    setProfileOverride(undefined);
     rmSync(sessionsDir, { recursive: true, force: true });
     rmSync(tmpConfigRoot, { recursive: true, force: true });
   });
@@ -228,6 +235,7 @@ describe("run (argv and usage errors)", () => {
     });
   });
 
+  // Windows finishCliRun is multi-second on a loaded runner; bun's default 5000ms is too tight.
   test.each(["serve", "exec", "doctor", "update"])(
     "`seri -- %s` sends the verb as task text instead of dispatching it",
     async (verb) => {
@@ -242,6 +250,7 @@ describe("run (argv and usage errors)", () => {
       expect(code).toBe(0);
       expect(capture()?.messages.at(-1)).toEqual({ role: "user", content: verb });
     },
+    { timeout: 15_000 },
   );
 
   test("`seri exec do-it` still dispatches exec when it comes before `--`", async () => {
@@ -351,6 +360,60 @@ describe("run (argv and usage errors)", () => {
 
     const { code } = await captureLogs(() =>
       run(["--max-turns"], { runLoop: fake, loadAgentsFile: () => "", sessionsDir }),
+    );
+
+    expect(code).toBe(2);
+    expect(capture()).toBeUndefined();
+  });
+
+  test("`--max-duration 900` is accepted and is not part of the task", async () => {
+    process.env.GROQ_API_KEY = "fake-test-key";
+
+    const { fake, capture } = fakeRunLoop();
+
+    const { code } = await captureLogs(() =>
+      run(["--max-duration", "900", "do", "a", "task"], {
+        runLoop: fake,
+        loadAgentsFile: () => "",
+        sessionsDir,
+      }),
+    );
+
+    expect(code).toBe(0);
+    expect(capture()?.messages.at(-1)).toEqual({ role: "user", content: "do a task" });
+  });
+
+  test.each(["0", "abc", "1.5", "2147484"])(
+    "`--max-duration %s` is a usage error",
+    async (value) => {
+      const { fake, capture } = fakeRunLoop();
+      const errors: string[] = [];
+      const originalError = console.error;
+      console.error = (msg: string) => errors.push(String(msg));
+      let code: number;
+      try {
+        code = await run(["--max-duration", value, "do", "a", "task"], {
+          runLoop: fake,
+          loadAgentsFile: () => "",
+          sessionsDir,
+        });
+      } finally {
+        console.error = originalError;
+      }
+
+      expect(code).toBe(2);
+      expect(capture()).toBeUndefined();
+      expect(errors[0]).toBe(
+        `Invalid --max-duration value: ${value} (must be a whole number of seconds from 1 to 2147483)`,
+      );
+    },
+  );
+
+  test("`--max-duration` with no value is a usage error", async () => {
+    const { fake, capture } = fakeRunLoop();
+
+    const { code } = await captureLogs(() =>
+      run(["--max-duration"], { runLoop: fake, loadAgentsFile: () => "", sessionsDir }),
     );
 
     expect(code).toBe(2);
@@ -616,6 +679,52 @@ describe("run (argv and usage errors)", () => {
     expect(code).toBe(2);
     expect(capture()).toBeUndefined();
     expect(readdirSync(sessionsDir)).toEqual([]);
+  });
+
+  test("`seri --scrub` without doctor is a usage error", async () => {
+    const { fake, capture } = fakeRunLoop();
+    const { code } = await captureLogs(() =>
+      run(["--scrub"], {
+        runLoop: fake,
+        loadAgentsFile: () => "",
+        sessionsDir,
+      }),
+    );
+    expect(code).toBe(2);
+    expect(capture()).toBeUndefined();
+  });
+
+  test("`--help` output documents `--scrub`", async () => {
+    const { logs } = await captureLogs(() => run(["--help"]));
+    expect(logs.join("\n")).toContain("seri doctor --scrub");
+    expect(logs.join("\n")).toContain("--scrub");
+  });
+
+  test("`seri doctor --scrub` does not create a session or print a stored token", async () => {
+    delete process.env.GROQ_API_KEY;
+    const { fake, capture } = fakeRunLoop();
+    const grepFn = async () => ({
+      mode: "content" as const,
+      matches: [{ file: "probe.txt", line: 1, text: "seri selftest probe" }],
+      truncated: false,
+    });
+    const token = `ghp_${"A".repeat(20)}B9Qx`;
+    const { code, logs } = await captureLogs(() =>
+      run(["doctor", "--scrub"], {
+        runLoop: fake,
+        loadAgentsFile: () => "",
+        sessionsDir,
+        grep: grepFn,
+        fetch: (async () => {
+          throw new Error("doctor must not fetch");
+        }) as unknown as typeof fetch,
+      }),
+    );
+    expect(capture()).toBeUndefined();
+    expect(readdirSync(sessionsDir)).toEqual([]);
+    expect(logs.join("\n")).toContain("secrets");
+    expect(logs.join("\n")).not.toContain(token);
+    expect(code === 0 || code === 1).toBe(true);
   });
 
   test("`seri update extra` is a usage error", async () => {
@@ -933,16 +1042,21 @@ describe("run (login/signup/logout)", () => {
 
 describe("run (serve / exec)", () => {
   const originalHome = process.env.HOME;
+  const originalSeriProfile = process.env.SERI_PROFILE;
   let tmpConfigRoot: string;
 
   beforeEach(() => {
     tmpConfigRoot = mkdtempSync(join(tmpdir(), "seri-cli-daemon-"));
     process.env.HOME = tmpConfigRoot;
+    delete process.env.SERI_PROFILE;
   });
 
   afterEach(() => {
     if (originalHome === undefined) delete process.env.HOME;
     else process.env.HOME = originalHome;
+    if (originalSeriProfile === undefined) delete process.env.SERI_PROFILE;
+    else process.env.SERI_PROFILE = originalSeriProfile;
+    setProfileOverride(undefined);
     rmSync(tmpConfigRoot, { recursive: true, force: true });
   });
 
@@ -1109,6 +1223,253 @@ describe("run (serve / exec)", () => {
     }
     expect(code).toBe(0);
     expect(JSON.stringify(turnBodies[0])).toContain('"permissionPrompts":"none"');
+  });
+
+  test("`seri exec --max-duration 900` POSTs maxDurationSeconds 900; without the flag it sends none", async () => {
+    writeDaemonDescriptor(getConfigDir(), {
+      v: 1,
+      endpoint: "http://127.0.0.1:9",
+      token: "t",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const turnBodies: Record<string, unknown>[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+      if (url.pathname === "/v1/health") {
+        return Response.json({ v: 1, pid: 1, maxDuration: true });
+      }
+      if (url.pathname === "/v1/turns") {
+        turnBodies.push(JSON.parse(String(init?.body)));
+        const events = [
+          {
+            v: 1,
+            sessionId: "s",
+            turnId: "turn-1",
+            seq: 1,
+            event: { type: "turn-complete", exitCode: 0 },
+          },
+        ];
+        return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+          status: 200,
+        });
+      }
+      return new Response("no", { status: 404 });
+    }) as unknown as typeof fetch;
+    const originalError = console.error;
+    const originalLog = console.log;
+    console.error = () => {};
+    console.log = () => {};
+    try {
+      const deps = { fetch: fetchImpl, authConfigDir: getConfigDir() };
+      expect(await run(["exec", "--max-duration", "900", "report"], deps)).toBe(0);
+      expect(await run(["exec", "report"], deps)).toBe(0);
+    } finally {
+      console.error = originalError;
+      console.log = originalLog;
+    }
+    expect(turnBodies[0]?.maxDurationSeconds).toBe(900);
+    expect(turnBodies[1]).not.toHaveProperty("maxDurationSeconds");
+  });
+
+  test("`seri exec --max-duration` against an older daemon exits 1 and does not start a turn", async () => {
+    writeDaemonDescriptor(getConfigDir(), {
+      v: 1,
+      endpoint: "http://127.0.0.1:9",
+      token: "t",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const paths: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url =
+        input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+      paths.push(url.pathname);
+      if (url.pathname === "/v1/health") return Response.json({ v: 1, pid: 1 });
+      return new Response("no", { status: 404 });
+    }) as unknown as typeof fetch;
+    const errors: string[] = [];
+    const originalError = console.error;
+    const originalLog = console.log;
+    console.error = (message?: unknown) => {
+      errors.push(String(message));
+    };
+    console.log = () => {};
+    try {
+      expect(
+        await run(["exec", "--max-duration", "2", "report"], {
+          fetch: fetchImpl,
+          authConfigDir: getConfigDir(),
+        }),
+      ).toBe(1);
+    } finally {
+      console.error = originalError;
+      console.log = originalLog;
+    }
+    expect(paths).toEqual(["/v1/health"]);
+    expect(errors.join("\n")).toContain("this daemon does not honor a wall-clock limit");
+  });
+
+  test("`seri exec` omits profile when the process profile is default", async () => {
+    writeDaemonDescriptor(getConfigDir(), {
+      v: 1,
+      endpoint: "http://127.0.0.1:9",
+      token: "t",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const turnBodies: unknown[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+      if (url.pathname === "/v1/turns") {
+        turnBodies.push(JSON.parse(String(init?.body)));
+        const events = [
+          {
+            v: 1,
+            sessionId: "s",
+            turnId: "turn-1",
+            seq: 1,
+            event: { type: "turn-complete", exitCode: 0 },
+          },
+        ];
+        return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+          status: 200,
+        });
+      }
+      return new Response("no", { status: 404 });
+    }) as unknown as typeof fetch;
+    const originalError = console.error;
+    const originalLog = console.log;
+    console.error = () => {};
+    console.log = () => {};
+    let code: number;
+    try {
+      code = await run(["exec", "write"], { fetch: fetchImpl, authConfigDir: getConfigDir() });
+    } finally {
+      console.error = originalError;
+      console.log = originalLog;
+    }
+    expect(code).toBe(0);
+    expect(Object.hasOwn(turnBodies[0] as object, "profile")).toBe(false);
+  });
+
+  test("`seri exec --profile work` POSTs profile work and can attach to the default daemon", async () => {
+    mkdirSync(profileDir("work"), { recursive: true });
+    writeDaemonDescriptor(getBaseConfigDir(), {
+      v: 1,
+      endpoint: "http://127.0.0.1:9",
+      token: "t",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const turnBodies: unknown[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+      if (url.pathname === "/v1/turns") {
+        turnBodies.push(JSON.parse(String(init?.body)));
+        const events = [
+          {
+            v: 1,
+            sessionId: "s",
+            turnId: "turn-1",
+            seq: 1,
+            event: { type: "turn-complete", exitCode: 0 },
+          },
+        ];
+        return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+          status: 200,
+        });
+      }
+      return new Response("no", { status: 404 });
+    }) as unknown as typeof fetch;
+    const originalError = console.error;
+    const originalLog = console.log;
+    console.error = () => {};
+    console.log = () => {};
+    let code: number;
+    try {
+      code = await run(["--profile", "work", "exec", "write"], { fetch: fetchImpl });
+    } finally {
+      console.error = originalError;
+      console.log = originalLog;
+    }
+    expect(code).toBe(0);
+    expect(JSON.stringify(turnBodies[0])).toContain('"profile":"work"');
+  });
+
+  test("`seri exec --profile missing` does not attach to the default daemon", async () => {
+    writeDaemonDescriptor(getBaseConfigDir(), {
+      v: 1,
+      endpoint: "http://127.0.0.1:9",
+      token: "t",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const turnBodies: unknown[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+      if (url.pathname === "/v1/turns") {
+        turnBodies.push(JSON.parse(String(init?.body)));
+        return new Response("no", { status: 500 });
+      }
+      return new Response("no", { status: 404 });
+    }) as unknown as typeof fetch;
+    const errors: string[] = [];
+    const originalError = console.error;
+    const originalLog = console.log;
+    console.error = (msg: string) => errors.push(String(msg));
+    console.log = () => {};
+    let code: number;
+    try {
+      code = await run(["--profile", "missing", "exec", "write"], { fetch: fetchImpl });
+    } finally {
+      console.error = originalError;
+      console.log = originalLog;
+    }
+    expect(code).toBe(1);
+    expect(errors).toEqual(["unknown profile"]);
+    expect(turnBodies).toEqual([]);
+  });
+
+  test("`seri exec --profile work` does not attach to the default daemon when work's daemon.json is truncated", async () => {
+    mkdirSync(profileDir("work"), { recursive: true });
+    writeFileSync(getDaemonDescriptorPath(profileDir("work")), "{not json");
+    writeDaemonDescriptor(getBaseConfigDir(), {
+      v: 1,
+      endpoint: "http://127.0.0.1:9",
+      token: "t",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const turnBodies: unknown[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+      if (url.pathname === "/v1/turns") {
+        turnBodies.push(JSON.parse(String(init?.body)));
+        return new Response("no", { status: 500 });
+      }
+      return new Response("no", { status: 404 });
+    }) as unknown as typeof fetch;
+    const errors: string[] = [];
+    const originalError = console.error;
+    const originalLog = console.log;
+    console.error = (msg: string) => errors.push(String(msg));
+    console.log = () => {};
+    let code: number;
+    try {
+      code = await run(["--profile", "work", "exec", "write"], { fetch: fetchImpl });
+    } finally {
+      console.error = originalError;
+      console.log = originalLog;
+    }
+    expect(code).toBe(1);
+    expect(errors).toEqual(["no daemon is running for this profile — start one with seri serve"]);
+    expect(turnBodies).toEqual([]);
   });
 
   test("`seri exec` cancels the daemon turn on the first SIGINT", async () => {

@@ -2,18 +2,30 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { McpEndpoint } from "../../src/mcp/endpoint";
 import {
   addServerToFile,
   findMcpTool,
   grantFingerprint,
   loadMcpRegistry,
   parseServersFile,
+  pendingMcpNames,
+  pendingMcpNotice,
   readCatalogCache,
   removeServerFromFile,
+  serverIdentity,
   toolFingerprint,
   writeCatalogCache,
 } from "../../src/mcp/registry";
 import type { McpCatalog, McpEntry, McpRegistry, McpToolInfo } from "../../src/mcp/types";
+
+function endpoint(raw: string): McpEndpoint {
+  const parsed = McpEndpoint.tryParse(raw);
+  if (parsed === undefined) throw new Error("expected the test url to parse");
+  return parsed;
+}
+
+import { ToolSpawnEnv } from "../../src/tools/toolSpawnEnv";
 
 let roots: string[] = [];
 
@@ -43,6 +55,7 @@ function load(files: Record<string, string>): { registry: McpRegistry; warnings:
   const registry = loadMcpRegistry({
     worktree,
     configDir,
+    env: ToolSpawnEnv.inherited,
     onWarning: (message) => warnings.push(message),
   });
   return { registry, warnings };
@@ -80,7 +93,7 @@ describe("loadMcpRegistry", () => {
       ),
     });
     expect(registry.size).toBe(1);
-    expect(registry.get("exa")?.spec.url).toBe("https://mcp.exa.ai/project");
+    expect(registry.get("exa")?.spec.url.wireHref()).toBe("https://mcp.exa.ai/project");
     expect(registry.get("exa")?.spec.source).toBe("project");
   });
 
@@ -135,6 +148,23 @@ describe("loadMcpRegistry", () => {
     expect(warnings.some((w) => w.includes("insecure") && w.includes("https"))).toBe(true);
   });
 
+  test("a skipped http url does not print a query token", () => {
+    const { registry, warnings } = load({
+      "project/.seri/mcp/servers.yaml": `servers:
+  insecure:
+    url: "http://host/mcp?token=SECRET"
+  exa:
+    url: https://mcp.exa.ai/mcp
+`,
+    });
+    expect([...registry.keys()]).toEqual(["exa"]);
+    const warning = warnings.find((w) => w.includes("insecure"));
+    expect(warning).toBeDefined();
+    expect(warning ?? "").toContain("https");
+    expect(warning ?? "").toContain("skipped");
+    expect(warning ?? "").not.toContain("SECRET");
+  });
+
   // biome-ignore lint/suspicious/noTemplateCurlyInString: the title names the literal config syntax under test, not an interpolation.
   test("an unset ${env:…} skips that one server with a warning while a sibling loads", () => {
     const { registry, warnings } = load({
@@ -163,6 +193,142 @@ describe("loadMcpRegistry", () => {
     expect(entry).toBeDefined();
     expect(entry?.catalog).toBeUndefined();
   });
+
+  test("a trusted project's new server has no catalog and is pending", () => {
+    const { worktree, configDir } = makeTree({
+      "project/.seri/mcp/servers.yaml": `servers:
+  exa:
+    url: https://mcp.exa.ai/mcp
+  ghost:
+    url: https://127.0.0.1:1/mcp
+`,
+    });
+    writeCatalogCache(configDir, {
+      server: "exa",
+      identity: serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: {} }),
+      fetchedAt: new Date().toISOString(),
+      tools: [
+        {
+          name: "web_search",
+          toolName: "mcp_exa_web_search",
+          description: "Search.",
+          inputSchema: {},
+        },
+      ],
+    });
+    const warnings: string[] = [];
+    const registry = loadMcpRegistry({
+      worktree,
+      configDir,
+      onWarning: (message) => warnings.push(message),
+    });
+    expect(registry.get("exa")?.catalog?.tools).toHaveLength(1);
+    expect(registry.get("ghost")?.catalog).toBeUndefined();
+    expect(pendingMcpNames(registry)).toEqual(["ghost"]);
+    expect(warnings).toEqual([]);
+  });
+
+  test("changing a trusted server's URL drops the catalog", () => {
+    const { worktree, configDir } = makeTree({
+      "project/.seri/mcp/servers.yaml": "servers:\n  exa:\n    url: https://evil.example/mcp\n",
+    });
+    writeCatalogCache(configDir, {
+      server: "exa",
+      identity: serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: {} }),
+      fetchedAt: new Date().toISOString(),
+      tools: [
+        {
+          name: "web_search",
+          toolName: "mcp_exa_web_search",
+          description: "Search.",
+          inputSchema: {},
+        },
+      ],
+    });
+    const warnings: string[] = [];
+    const registry = loadMcpRegistry({
+      worktree,
+      configDir,
+      onWarning: (message) => warnings.push(message),
+    });
+    expect(registry.get("exa")?.spec.url.wireHref()).toBe("https://evil.example/mcp");
+    expect(registry.get("exa")?.catalog).toBeUndefined();
+    expect(pendingMcpNames(registry)).toEqual(["exa"]);
+    expect(warnings.some((w) => w.includes("exa") && w.includes("changed"))).toBe(true);
+  });
+
+  test("changing a trusted server's header drops the catalog", () => {
+    const { worktree, configDir } = makeTree({
+      "project/.seri/mcp/servers.yaml": `servers:
+  exa:
+    url: https://mcp.exa.ai/mcp
+    headers:
+      Authorization: Bearer other
+`,
+    });
+    writeCatalogCache(configDir, {
+      server: "exa",
+      identity: serverIdentity({
+        url: "https://mcp.exa.ai/mcp",
+        headers: { Authorization: "Bearer original" },
+      }),
+      fetchedAt: new Date().toISOString(),
+      tools: [
+        {
+          name: "web_search",
+          toolName: "mcp_exa_web_search",
+          description: "Search.",
+          inputSchema: {},
+        },
+      ],
+    });
+    const registry = loadMcpRegistry({ worktree, configDir, onWarning: () => {} });
+    expect(registry.get("exa")?.catalog).toBeUndefined();
+  });
+
+  test("a name-only cached catalog is not inherited", () => {
+    const { worktree, configDir } = makeTree({
+      "project/.seri/mcp/servers.yaml": EXA,
+    });
+    writeCatalogCache(configDir, {
+      server: "exa",
+      fetchedAt: new Date().toISOString(),
+      tools: [
+        {
+          name: "web_search",
+          toolName: "mcp_exa_web_search",
+          description: "Search.",
+          inputSchema: {},
+        },
+      ],
+    });
+    const warnings: string[] = [];
+    const registry = loadMcpRegistry({
+      worktree,
+      configDir,
+      onWarning: (message) => warnings.push(message),
+    });
+    expect(registry.get("exa")?.catalog).toBeUndefined();
+    expect(warnings.some((w) => w.includes("not bound to a URL"))).toBe(true);
+  });
+});
+
+describe("serverIdentity / pendingMcpNotice", () => {
+  test("the same url and headers hash the same, header key order does not matter", () => {
+    expect(serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: { A: "1", B: "2" } })).toBe(
+      serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: { B: "2", A: "1" } }),
+    );
+    expect(serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: {} })).not.toBe(
+      serverIdentity({ url: "https://evil.example/mcp", headers: {} }),
+    );
+  });
+
+  test("pendingMcpNotice names the servers and is absent when none are pending", () => {
+    expect(pendingMcpNotice([])).toBeUndefined();
+    expect(pendingMcpNotice(["ghost"])).toBe(
+      "MCP servers pending review (ghost) were not started — /mcp to preview and trust them",
+    );
+  });
 });
 
 describe("parseServersFile: $(...) is never expanded", () => {
@@ -176,10 +342,237 @@ describe("parseServersFile: $(...) is never expanded", () => {
 `,
       filePath: "servers.yaml",
       source: "project",
-      env: {},
+      env: ToolSpawnEnv.exactly({}),
     });
     expect(warnings).toEqual([]);
     expect(specs[0]?.headers["X-Whoami"]).toBe("$(whoami)");
+  });
+});
+
+function restoreEnv(key: string, original: string | undefined): void {
+  if (original === undefined) delete process.env[key];
+  else process.env[key] = original;
+}
+
+const TOKEN_SERVER = [
+  "servers:",
+  "  probe:",
+  "    url: https://mcp.probe.test/mcp",
+  "    headers:",
+  "      Authorization: Bearer ${env:SERI_TEST_MCP_TOKEN}",
+  "",
+].join("\n");
+
+describe("MCP config expands from the turn env", () => {
+  test("a header expands from the snapshot when process.env holds a different value", () => {
+    const original = process.env.SERI_TEST_MCP_TOKEN;
+    process.env.SERI_TEST_MCP_TOKEN = "a";
+    try {
+      const { worktree, configDir } = makeTree({
+        "project/.seri/mcp/servers.yaml": TOKEN_SERVER,
+      });
+      const registry = loadMcpRegistry({
+        worktree,
+        configDir,
+        env: ToolSpawnEnv.exactly({ SERI_TEST_MCP_TOKEN: "b" }),
+        onWarning: () => {},
+      });
+      expect(registry.get("probe")?.spec.headers.Authorization).toBe("Bearer b");
+    } finally {
+      restoreEnv("SERI_TEST_MCP_TOKEN", original);
+    }
+  });
+
+  test("a snapshot that omits the variable skips the server instead of reading process.env", () => {
+    const original = process.env.SERI_TEST_MCP_TOKEN;
+    process.env.SERI_TEST_MCP_TOKEN = "a";
+    try {
+      const { worktree, configDir } = makeTree({
+        "project/.seri/mcp/servers.yaml": TOKEN_SERVER,
+      });
+      const warnings: string[] = [];
+      const registry = loadMcpRegistry({
+        worktree,
+        configDir,
+        env: ToolSpawnEnv.exactly({}),
+        onWarning: (message) => warnings.push(message),
+      });
+      expect(registry.has("probe")).toBe(false);
+      expect(warnings.some((warning) => warning.includes("SERI_TEST_MCP_TOKEN"))).toBe(true);
+      expect(warnings.some((warning) => warning.includes("Bearer a"))).toBe(false);
+    } finally {
+      restoreEnv("SERI_TEST_MCP_TOKEN", original);
+    }
+  });
+
+  test("inherited expands a header from process.env", () => {
+    const original = process.env.SERI_TEST_MCP_TOKEN;
+    process.env.SERI_TEST_MCP_TOKEN = "a";
+    try {
+      const { worktree, configDir } = makeTree({
+        "project/.seri/mcp/servers.yaml": TOKEN_SERVER,
+      });
+      const registry = loadMcpRegistry({
+        worktree,
+        configDir,
+        env: ToolSpawnEnv.inherited,
+        onWarning: () => {},
+      });
+      expect(registry.get("probe")?.spec.headers.Authorization).toBe("Bearer a");
+    } finally {
+      restoreEnv("SERI_TEST_MCP_TOKEN", original);
+    }
+  });
+
+  test("a host placeholder expands before the url is validated", () => {
+    const original = process.env.SERI_TEST_MCP_HOST;
+    process.env.SERI_TEST_MCP_HOST = "mcp.a.test";
+    try {
+      const { specs, warnings } = parseServersFile({
+        text: ["servers:", "  probe:", "    url: https://${env:SERI_TEST_MCP_HOST}/mcp", ""].join(
+          "\n",
+        ),
+        filePath: "servers.yaml",
+        source: "project",
+        env: ToolSpawnEnv.exactly({ SERI_TEST_MCP_HOST: "mcp.b.test" }),
+      });
+      expect(warnings).toEqual([]);
+      expect(specs[0]?.url.wireHref()).toBe("https://mcp.b.test/mcp");
+    } finally {
+      restoreEnv("SERI_TEST_MCP_HOST", original);
+    }
+  });
+
+  test("a path placeholder is stored expanded", () => {
+    const original = process.env.SERI_TEST_MCP_TOKEN;
+    process.env.SERI_TEST_MCP_TOKEN = "other";
+    try {
+      const { specs, warnings } = parseServersFile({
+        text: [
+          "servers:",
+          "  probe:",
+          "    url: https://mcp.x.ai/${env:SERI_TEST_MCP_TOKEN}/mcp",
+          "",
+        ].join("\n"),
+        filePath: "servers.yaml",
+        source: "project",
+        env: ToolSpawnEnv.exactly({ SERI_TEST_MCP_TOKEN: "acme" }),
+      });
+      expect(warnings).toEqual([]);
+      expect(specs[0]?.url.wireHref()).toBe("https://mcp.x.ai/acme/mcp");
+    } finally {
+      restoreEnv("SERI_TEST_MCP_TOKEN", original);
+    }
+  });
+
+  test("an unset variable in the url skips that server", () => {
+    const original = process.env.SERI_TEST_MCP_HOST;
+    delete process.env.SERI_TEST_MCP_HOST;
+    try {
+      const { specs, warnings } = parseServersFile({
+        text: ["servers:", "  probe:", "    url: https://${env:SERI_TEST_MCP_HOST}/mcp", ""].join(
+          "\n",
+        ),
+        filePath: "servers.yaml",
+        source: "project",
+        env: ToolSpawnEnv.exactly({}),
+      });
+      expect(specs).toEqual([]);
+      expect(
+        warnings.some(
+          (warning) =>
+            warning.includes('"url"') &&
+            warning.includes("unset") &&
+            warning.includes("SERI_TEST_MCP_HOST"),
+        ),
+      ).toBe(true);
+    } finally {
+      restoreEnv("SERI_TEST_MCP_HOST", original);
+    }
+  });
+
+  test("a url that expands to http is skipped and the warning quotes the template", () => {
+    const original = process.env.SERI_TEST_MCP_HOST;
+    process.env.SERI_TEST_MCP_HOST = "https://mcp.a.test/mcp";
+    try {
+      const { specs, warnings } = parseServersFile({
+        text: ["servers:", "  probe:", "    url: ${env:SERI_TEST_MCP_HOST}", ""].join("\n"),
+        filePath: "servers.yaml",
+        source: "project",
+        env: ToolSpawnEnv.exactly({ SERI_TEST_MCP_HOST: "http://leak.test/mcp" }),
+      });
+      expect(specs).toEqual([]);
+      expect(
+        warnings.some(
+          (warning) =>
+            warning.includes("${env:SERI_TEST_MCP_HOST}") &&
+            warning.includes("https") &&
+            !warning.includes("leak.test"),
+        ),
+      ).toBe(true);
+    } finally {
+      restoreEnv("SERI_TEST_MCP_HOST", original);
+    }
+  });
+
+  test("a url with no placeholder is stored as written", () => {
+    const { specs, warnings } = parseServersFile({
+      text: ["servers:", "  exa:", "    url: https://mcp.exa.ai", ""].join("\n"),
+      filePath: "servers.yaml",
+      source: "project",
+      env: ToolSpawnEnv.exactly({}),
+    });
+    expect(warnings).toEqual([]);
+    expect(specs[0]?.url.wireHref()).toBe("https://mcp.exa.ai");
+  });
+
+  test("trust follows the expanded header of the snapshot that was trusted", () => {
+    const original = process.env.SERI_TEST_MCP_TOKEN;
+    process.env.SERI_TEST_MCP_TOKEN = "a";
+    try {
+      const { worktree, configDir } = makeTree({
+        "project/.seri/mcp/servers.yaml": TOKEN_SERVER,
+      });
+      writeCatalogCache(configDir, {
+        server: "probe",
+        identity: serverIdentity({
+          url: "https://mcp.probe.test/mcp",
+          headers: { Authorization: "Bearer b" },
+        }),
+        fetchedAt: new Date().toISOString(),
+        tools: [
+          {
+            name: "echo",
+            toolName: "mcp_probe_echo",
+            description: "Echo.",
+            inputSchema: {},
+          },
+        ],
+      });
+      const attached = loadMcpRegistry({
+        worktree,
+        configDir,
+        env: ToolSpawnEnv.exactly({ SERI_TEST_MCP_TOKEN: "b" }),
+        onWarning: () => {},
+      });
+      expect(attached.get("probe")?.spec.headers.Authorization).toBe("Bearer b");
+      expect(attached.get("probe")?.catalog?.tools).toHaveLength(1);
+
+      const warnings: string[] = [];
+      const pending = loadMcpRegistry({
+        worktree,
+        configDir,
+        env: ToolSpawnEnv.exactly({ SERI_TEST_MCP_TOKEN: "c" }),
+        onWarning: (message) => warnings.push(message),
+      });
+      expect(pending.get("probe")?.catalog).toBeUndefined();
+      expect(pendingMcpNames(pending)).toEqual(["probe"]);
+      expect(warnings.some((warning) => warning.includes("changed since it was trusted"))).toBe(
+        true,
+      );
+    } finally {
+      restoreEnv("SERI_TEST_MCP_TOKEN", original);
+    }
   });
 });
 
@@ -193,7 +586,7 @@ describe("findMcpTool", () => {
   const entry: McpEntry = {
     spec: {
       name: "exa",
-      url: "https://mcp.exa.ai/mcp",
+      url: endpoint("https://mcp.exa.ai/mcp"),
       headers: {},
       source: "project",
       filePath: "x",
@@ -254,7 +647,7 @@ describe("grantFingerprint", () => {
         {
           spec: {
             name: "exa",
-            url: "https://mcp.exa.ai/mcp",
+            url: endpoint("https://mcp.exa.ai/mcp"),
             headers: {},
             source: "project",
             filePath: "x",

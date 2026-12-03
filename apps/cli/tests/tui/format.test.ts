@@ -185,6 +185,12 @@ describe("formatDoneLine", () => {
       expected: `done: repeated-denials · ${formatTokenProgress(exact)}`,
     },
     {
+      name: "destructive-denied + totals",
+      reason: "destructive-denied",
+      tokens: exact,
+      expected: `done: destructive-denied · ${formatTokenProgress(exact)}`,
+    },
+    {
       name: "happy missing tokens",
       reason: "no-tool-call",
       expected: "done",
@@ -198,6 +204,17 @@ describe("formatDoneLine", () => {
       name: "aborted missing tokens",
       reason: "aborted",
       expected: "done: aborted",
+    },
+    {
+      name: "timed-out is its own failure line, not aborted",
+      reason: "timed-out",
+      tokens: exact,
+      expected: `done: timed-out · ${formatTokenProgress(exact)}`,
+    },
+    {
+      name: "model-refusal is a failure line",
+      reason: "model-refusal",
+      expected: "done: model-refusal",
     },
   ];
 
@@ -486,7 +503,7 @@ describe("formatMcpRow", () => {
     expect(formatMcpRow(row)).toBe("supabase · ✕ unreachable");
   });
 
-  test("an idle server with no cached catalog shows no tool count", () => {
+  test("an idle server with no cached catalog is pending review", () => {
     const row: McpPanelRow = {
       kind: "server",
       name: "notion",
@@ -494,7 +511,7 @@ describe("formatMcpRow", () => {
       status: { state: "idle" },
       toolCount: undefined,
     };
-    expect(formatMcpRow(row)).toBe("notion · idle, connects on first use");
+    expect(formatMcpRow(row)).toBe("notion · pending review");
   });
 
   test("a single cached tool is singular, not plural", () => {

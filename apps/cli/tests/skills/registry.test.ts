@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildSystemPrompt } from "../../src/agents/systemPrompt";
 import {
+  loadSkill,
   loadSkillRegistry,
   modelVisibleSkills,
   readSkillBody,
@@ -151,6 +152,22 @@ describe("loadSkillRegistry", () => {
       true,
     );
   });
+
+  test("announce false keeps parse warnings and drops the per-scope summary", () => {
+    const { worktree, configDir } = makeTree({
+      "project/.seri/skills/reviewer/SKILL.md": SIMPLE,
+      "project/.seri/skills/broken/SKILL.md": "---\nname: [unclosed\n---\n\nbody\n",
+    });
+    const warnings: string[] = [];
+    loadSkillRegistry({
+      worktree,
+      configDir,
+      onWarning: (message) => warnings.push(message),
+      announce: false,
+    });
+    expect(warnings.some((w) => w.startsWith("skills from "))).toBe(false);
+    expect(warnings.some((w) => w.includes("broken") && w.includes("not valid YAML"))).toBe(true);
+  });
 });
 
 describe("readSkillBody", () => {
@@ -186,6 +203,28 @@ describe("substituteSkillArgs", () => {
 
   test("a token inside the substituted text is not itself substituted", () => {
     expect(substituteSkillArgs("$ARGUMENTS", "literally $1 dollars")).toBe("literally $1 dollars");
+  });
+});
+
+describe("loadSkill", () => {
+  test("prefixes the skill directory and substitutes arguments", () => {
+    const { skills } = load({ "project/.seri/skills/reviewer/SKILL.md": SIMPLE });
+    const spec = skills.get("reviewer");
+    if (spec === undefined) throw new Error("expected reviewer skill");
+    expect(loadSkill(spec, "the wrap")).toBe(
+      `Base directory for this skill: ${dirname(spec.filePath)}\n\nReview the diff for: the wrap`,
+    );
+  });
+
+  test("a global skill names its profile directory, not the worktree", () => {
+    const { skills } = load({ "profile/skills/reviewer/SKILL.md": SIMPLE });
+    const spec = skills.get("reviewer");
+    if (spec === undefined) throw new Error("expected reviewer skill");
+    const text = loadSkill(spec, "");
+    expect(text).toBe(
+      `Base directory for this skill: ${dirname(spec.filePath)}\n\nReview the diff for: `,
+    );
+    expect(text).toContain(join("profile", "skills", "reviewer"));
   });
 });
 

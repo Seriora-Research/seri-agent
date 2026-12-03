@@ -69,6 +69,7 @@ function restoreSessionStore(sessionsDir: string): void {
 
 const CLI = pathToFileURL(join(import.meta.dir, "../../src/cli.ts")).href;
 const SESSION_MODULE = pathToFileURL(join(import.meta.dir, "../../src/session/session.ts")).href;
+const TIME_LIMIT_MODULE = pathToFileURL(join(import.meta.dir, "../../src/loop/timeLimit.ts")).href;
 
 // isTTY must come from a real pty; a fake true does not prove raw-mode input.
 function childScriptCancel(dir: string): string {
@@ -435,14 +436,14 @@ function childScriptGatewayNoticeTui(dir: string): string {
     `  return realFetch(url, opts);`,
     `};`,
     `async function* runLoopFake(opts) {`,
-    `  console.log("\\nRUNLOOP_CALL model=" + opts.model.id + " provider=" + opts.provider);`,
+    `  console.log("\\nRUNLOOP_CALL model=" + opts.model.modelId + " provider=" + opts.provider);`,
     `  yield { type: "done", reason: "no-tool-call" };`,
     `  return opts.messages;`,
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
     `  getGroqModel: () => ({}),`,
-    `  getGatewayModel: (id) => ({ id, via: "gateway" }),`,
+    `  getGatewayModel: (id) => ({ modelId: id, provider: "gateway" }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -462,7 +463,7 @@ function childScriptModelSwitch(dir: string): string {
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
     `  const named = (opts.system.match(/You are powered by the model named ([^\\n]+)\\./) || [])[1];`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.id + " messages=" + opts.messages.length + " identity=" + named + " hasExactId=" + /exact model ID/i.test(opts.system));`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.modelId + " messages=" + opts.messages.length + " identity=" + named + " hasExactId=" + /exact model ID/i.test(opts.system));`,
     `  yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "ok " + calls }] };`,
     `  console.log("\\nRUNLOOP_DONE " + calls);`,
     `  yield { type: "done", reason: "no-tool-call" };`,
@@ -470,7 +471,7 @@ function childScriptModelSwitch(dir: string): string {
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -481,7 +482,7 @@ function childScriptModelSwitch(dir: string): string {
 }
 
 // Delete SERI_DISABLE_MODELS_FETCH; the suite npm script sets it to 1 for the whole bun test process.
-function childScriptEffortPersist(dir: string): string {
+function childScriptEffortPersist(dir: string, startIdle = false): string {
   return [
     `process.env.HOME = ${JSON.stringify(dir)};`,
     `process.env.GROQ_API_KEY = "fake-test-key";`,
@@ -508,9 +509,9 @@ function childScriptEffortPersist(dir: string): string {
     `  yield { type: "done", reason: "no-tool-call" };`,
     `  return opts.messages;`,
     `}`,
-    `await cli.run(["do", "a", "task"], {`,
+    `await cli.run(${startIdle ? "[]" : '["do", "a", "task"]'}, {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -547,7 +548,7 @@ function childScriptEffortDefaultAtMount(dir: string): string {
     `}`,
     `const code = await cli.run([], {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -567,7 +568,7 @@ function childScriptModelMultiRoute(dir: string): string {
     `let calls = 0;`,
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.id + " provider=" + opts.provider);`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.modelId + " provider=" + opts.provider);`,
     `  yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "ok " + calls }] };`,
     `  console.log("\\nRUNLOOP_DONE " + calls);`,
     `  yield { type: "done", reason: "no-tool-call" };`,
@@ -575,8 +576,8 @@ function childScriptModelMultiRoute(dir: string): string {
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
-    `  getAnthropicModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
+    `  getAnthropicModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -597,7 +598,7 @@ function childScriptModelPickRerouted(dir: string): string {
     `let calls = 0;`,
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.id + " provider=" + opts.provider);`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.modelId + " provider=" + opts.provider);`,
     `  yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "ok " + calls }] };`,
     `  console.log("\\nRUNLOOP_DONE " + calls);`,
     `  yield { type: "done", reason: "no-tool-call" };`,
@@ -605,8 +606,8 @@ function childScriptModelPickRerouted(dir: string): string {
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
-    `  getAnthropicModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
+    `  getAnthropicModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -625,7 +626,7 @@ function childScriptModelSwitchMultiToolCall(dir: string): string {
     `let calls = 0;`,
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.id);`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.modelId);`,
     `  if (calls === 2) {`,
     `    yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "tool-call-1" }] };`,
     `    yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "tool-call-2" }] };`,
@@ -641,7 +642,7 @@ function childScriptModelSwitchMultiToolCall(dir: string): string {
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -662,7 +663,7 @@ function childScriptModelSwitchFailure(dir: string): string {
     `let calls = 0;`,
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.id);`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.modelId);`,
     `  if (calls === 1) {`,
     `    yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "ok" }] };`,
     `    yield { type: "done", reason: "no-tool-call" };`,
@@ -676,7 +677,7 @@ function childScriptModelSwitchFailure(dir: string): string {
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(sessionsDir)},`,
@@ -697,14 +698,14 @@ function childScriptModelPickKeyless(dir: string): string {
     `let calls = 0;`,
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.id);`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " model=" + opts.model.modelId);`,
     `  yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "ok" }] };`,
     `  yield { type: "done", reason: "no-tool-call" };`,
     `  return opts.messages;`,
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getGroqModel: (id) => ({ id }),`,
+    `  getGroqModel: (id) => ({ modelId: id }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -727,15 +728,15 @@ function childScriptReroute(dir: string): string {
     `let calls = 0;`,
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " via=" + opts.model.via + " provider=" + opts.provider);`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " via=" + opts.model.provider + " provider=" + opts.provider);`,
     `  yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "ok " + calls }] };`,
     `  yield { type: "done", reason: "no-tool-call" };`,
     `  return opts.messages;`,
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getOpenRouterModel: (id) => ({ id, via: "or" }),`,
-    `  getAnthropicModel: (id) => ({ id, via: "anthropic" }),`,
+    `  getOpenRouterModel: (id) => ({ modelId: id, provider: "or" }),`,
+    `  getAnthropicModel: (id) => ({ modelId: id, provider: "anthropic" }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -758,15 +759,15 @@ function childScriptNoReroute(dir: string): string {
     `let calls = 0;`,
     `async function* runLoopFake(opts) {`,
     `  calls++;`,
-    `  console.log("\\nRUNLOOP_CALL " + calls + " via=" + opts.model.via + " provider=" + opts.provider);`,
+    `  console.log("\\nRUNLOOP_CALL " + calls + " via=" + opts.model.provider + " provider=" + opts.provider);`,
     `  yield { type: "messages-updated", messages: [...opts.messages, { role: "assistant", content: "ok " + calls }] };`,
     `  yield { type: "done", reason: "no-tool-call" };`,
     `  return opts.messages;`,
     `}`,
     `await cli.run(["do", "a", "task"], {`,
     `  runLoop: runLoopFake,`,
-    `  getOpenRouterModel: (id) => ({ id, via: "or" }),`,
-    `  getAnthropicModel: (id) => ({ id, via: "anthropic" }),`,
+    `  getOpenRouterModel: (id) => ({ modelId: id, provider: "or" }),`,
+    `  getAnthropicModel: (id) => ({ modelId: id, provider: "anthropic" }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -821,6 +822,32 @@ function childScriptQuitMidTurn(dir: string): string {
     `  permissionsDir: ${JSON.stringify(join(dir, "config"))},`,
     `});`,
     `console.log("\\nEXIT_CODE " + code);`,
+  ].join("\n");
+}
+
+function childScriptTimeLimit(dir: string): string {
+  return [
+    `process.env.HOME = ${JSON.stringify(dir)};`,
+    `process.env.GROQ_API_KEY = "fake-test-key";`,
+    `const cli = await import(${JSON.stringify(CLI)});`,
+    `const { stopReasonOf } = await import(${JSON.stringify(TIME_LIMIT_MODULE)});`,
+    `let calls = 0;`,
+    `async function* runLoopFake(opts) {`,
+    `  calls++;`,
+    `  await new Promise((resolve) => opts.signal.addEventListener("abort", resolve, { once: true }));`,
+    `  console.log("\\nRUNLOOP_STOPPED " + calls + " " + stopReasonOf(opts.signal));`,
+    `  yield { type: "done", reason: stopReasonOf(opts.signal) };`,
+    `  return opts.messages;`,
+    `}`,
+    `await cli.run(["--max-duration", "1", "do", "a", "task"], {`,
+    `  runLoop: runLoopFake,`,
+    `  getGroqModel: () => ({}),`,
+    `  loadAgentsFile: () => "",`,
+    `  isTTY: process.stdout.isTTY,`,
+    `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
+    `  checkpointsDir: ${JSON.stringify(join(dir, "checkpoints"))},`,
+    `  permissionsDir: ${JSON.stringify(join(dir, "config"))},`,
+    `});`,
   ].join("\n");
 }
 
@@ -913,7 +940,11 @@ function childScriptRewindDuringStream(dir: string, flagPath: string): string {
   ].join("\n");
 }
 
-function childScriptSetup(dir: string, extraEnv: Record<string, string> = {}): string {
+function childScriptSetup(
+  dir: string,
+  extraEnv: Record<string, string> = {},
+  argv: readonly string[] = ["do", "a", "task"],
+): string {
   return [
     `process.env.HOME = ${JSON.stringify(dir)};`,
     `process.env.SERI_DISABLE_MODELS_FETCH = "1";`,
@@ -927,7 +958,7 @@ function childScriptSetup(dir: string, extraEnv: Record<string, string> = {}): s
     `  console.log("\\nRUNLOOP_READY");`,
     `  await new Promise(() => {});`,
     `}`,
-    `await cli.run(["do", "a", "task"], {`,
+    `await cli.run(${JSON.stringify(argv)}, {`,
     `  runLoop: runLoopFake,`,
     `  getGroqModel: () => ({}),`,
     `  loadAgentsFile: () => "",`,
@@ -939,7 +970,7 @@ function childScriptSetup(dir: string, extraEnv: Record<string, string> = {}): s
   ].join("\n");
 }
 
-function childScriptAuth(dir: string): string {
+function childScriptAuth(dir: string, argv: readonly string[] = ["do", "a", "task"]): string {
   return [
     `process.env.HOME = ${JSON.stringify(dir)};`,
     `process.env.SERI_DISABLE_MODELS_FETCH = "1";`,
@@ -974,7 +1005,7 @@ function childScriptAuth(dir: string): string {
     `  authStore.clearAuthSession(configDir);`,
     `  (onMessage ?? console.log)(existing ? "Logged out." : "Not logged in.");`,
     `}`,
-    `await cli.run(["do", "a", "task"], {`,
+    `await cli.run(${JSON.stringify(argv)}, {`,
     `  runLoop: runLoopFake,`,
     `  getGroqModel: () => ({}),`,
     `  loadAgentsFile: () => "",`,
@@ -1092,7 +1123,10 @@ function childScriptAuthLoginRace(dir: string): string {
   ].join("\n");
 }
 
-function childScriptGuidedSetup(dir: string): string {
+function childScriptGuidedSetup(
+  dir: string,
+  argv: readonly string[] = ["do", "a", "task"],
+): string {
   return [
     `process.env.HOME = ${JSON.stringify(dir)};`,
     `process.env.SERI_DISABLE_MODELS_FETCH = "1";`,
@@ -1108,7 +1142,7 @@ function childScriptGuidedSetup(dir: string): string {
     `  yield { type: "done", reason: "no-tool-call" };`,
     `  return opts.messages;`,
     `}`,
-    `const code = await cli.run(["do", "a", "task"], {`,
+    `const code = await cli.run(${JSON.stringify(argv)}, {`,
     `  runLoop: runLoopFake,`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
@@ -1120,7 +1154,10 @@ function childScriptGuidedSetup(dir: string): string {
   ].join("\n");
 }
 
-function childScriptLoggedInZeroKeys(dir: string): string {
+function childScriptLoggedInZeroKeys(
+  dir: string,
+  argv: readonly string[] = ["do", "a", "task"],
+): string {
   return [
     `process.env.HOME = ${JSON.stringify(dir)};`,
     `process.env.SERI_DISABLE_MODELS_FETCH = "1";`,
@@ -1144,9 +1181,9 @@ function childScriptLoggedInZeroKeys(dir: string): string {
     `  yield { type: "done", reason: "no-tool-call" };`,
     `  return opts.messages;`,
     `}`,
-    `const code = await cli.run(["do", "a", "task"], {`,
+    `const code = await cli.run(${JSON.stringify(argv)}, {`,
     `  runLoop: runLoopFake,`,
-    `  getGatewayModel: (id) => ({ id, via: "gateway" }),`,
+    `  getGatewayModel: (id) => ({ modelId: id, provider: "gateway" }),`,
     `  loadAgentsFile: () => "",`,
     `  isTTY: process.stdout.isTTY,`,
     `  sessionsDir: ${JSON.stringify(join(dir, "sessions"))},`,
@@ -1365,7 +1402,7 @@ function childScriptClear(dir: string): string {
     `  console.log("\\nRUNLOOP_READY " + calls);`,
     `  await opts.tools.write_file.execute(`,
     `    { path: "note.txt", content: "turn " + calls },`,
-    `    { toolCallId: "c" + calls, messages: opts.messages },`,
+    `    { toolCallId: "c" + calls, messages: opts.messages, context: { rewindTo: Math.max(0, opts.messages.length - 1) } },`,
     `  );`,
     `  console.log("\\nWROTE " + calls);`,
     `  yield { type: "tool-call", name: "write_file", args: { path: "note.txt" } };`,
@@ -1504,7 +1541,6 @@ const PTY_RESIZE_SPAWN = 'stty rows "$1" cols "$2"; shift 2; exec "$@"';
 async function startChild(
   scriptPath: string,
   cwd: string,
-  // dismissSplash defaults true: the welcome splash blocks RUNLOOP_READY on every interactive launch.
   opts: { dismissSplash?: boolean; terminalSize?: { cols: number; rows: number } } = {},
 ): Promise<{
   child: ReturnType<typeof spawn>;
@@ -1619,7 +1655,7 @@ async function startChild(
   };
 
   // SPLASH_MARK is the earliest text the splash's first frame prints.
-  if (opts.dismissSplash ?? true) {
+  if (opts.dismissSplash === true) {
     await sawLine(SPLASH_MARK);
     // The banner can paint before the menu that owns Escape.
     await sawLine("Esc continue");
@@ -1970,6 +2006,25 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
     }
   }, 60_000);
 
+  test("--max-duration cuts off each task on its own budget and the TUI stays open for the next", async () => {
+    const scriptPath = join(dir, "child-time-limit.mjs");
+    writeFileSync(scriptPath, childScriptTimeLimit(dir));
+
+    const { child, sawLine } = await startChild(scriptPath, dir);
+    try {
+      await sawLine("RUNLOOP_STOPPED 1 timed-out");
+      await sawLine("done: timed-out");
+
+      child.stdin?.write("a second task");
+      await sawLine("a second task");
+      child.stdin?.write("\r");
+
+      await sawLine("RUNLOOP_STOPPED 2 timed-out");
+    } finally {
+      child.kill("SIGKILL");
+    }
+  }, 60_000);
+
   test("a cancelled turn leaves its own prompt in the session the next turn is built from", async () => {
     const scriptPath = join(dir, "child-cancelled-turn-context.mjs");
     writeFileSync(scriptPath, childScriptCancelledTurnContext(dir));
@@ -2212,12 +2267,19 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
     seedConfig(dir, { SERI_REASONING_EFFORT: "low" });
 
     const scriptPath = join(dir, "child-effort-persist-header.mjs");
-    writeFileSync(scriptPath, childScriptEffortPersist(dir));
+    writeFileSync(scriptPath, childScriptEffortPersist(dir, true));
 
     const { child, sawLine, sawInFrameTimes, lastFrame } = await startChild(scriptPath, dir, {
-      terminalSize: { cols: 100, rows: 30 },
+      // Idle splash lets prewarmModelCatalog finish; a queued task peeks the bundled catalog
+      // and formatModeDetail drops the effort suffix. 140 cols keeps leftover after the turn.
+      dismissSplash: true,
+      terminalSize: { cols: 140, rows: 30 },
     });
     try {
+      await sawLine("approve-each mode on");
+      child.stdin?.write("do a task");
+      await sawLine("do a task");
+      child.stdin?.write("\r");
       await sawLine("RUNLOOP_CALL 1 reasoningEffort=low");
       await sawLine("RUNLOOP_DONE 1");
       await sawLine("reasoning-model · groq · low");
@@ -4112,7 +4174,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-bare.mjs");
       writeFileSync(scriptPath, childScriptBare(dir));
 
-      const { child, sawLine, exited, rawOccurrences } = await startChild(scriptPath, dir);
+      const { child, sawLine, exited, rawOccurrences } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
+      });
       try {
         await sawLine("approve-each mode on");
         await wait100ms();
@@ -4145,6 +4209,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       writeFileSync(scriptPath, childScriptBare(dir));
 
       const { child, sawLine, lastFrame, rawOccurrences } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
         terminalSize: { cols: 100, rows: 30 },
       });
       try {
@@ -4182,6 +4247,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       writeFileSync(scriptPath, childScriptEffortDefaultAtMount(dir));
 
       const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
         terminalSize: { cols: 100, rows: 30 },
       });
       try {
@@ -4196,7 +4262,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-bare-quit.mjs");
       writeFileSync(scriptPath, childScriptBare(dir));
 
-      const { child, sawLine, exited } = await startChild(scriptPath, dir);
+      const { child, sawLine, exited } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
+      });
       try {
         await sawLine("approve-each mode on");
         await wait100ms();
@@ -4229,7 +4297,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-max-turns.mjs");
       writeFileSync(scriptPath, childScriptMaxTurns(dir));
 
-      const { child, sawLine } = await startChild(scriptPath, dir);
+      const { child, sawLine } = await startChild(scriptPath, dir, { dismissSplash: true });
       try {
         await sawLine("approve-each mode on");
 
@@ -4251,7 +4319,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-max-turns-default.mjs");
       writeFileSync(scriptPath, childScriptMaxTurns(dir));
 
-      const { child, sawLine } = await startChild(scriptPath, dir);
+      const { child, sawLine } = await startChild(scriptPath, dir, { dismissSplash: true });
       try {
         await sawLine("approve-each mode on");
 
@@ -4270,7 +4338,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-profile-new.mjs");
       writeFileSync(scriptPath, childScriptBare(dir));
 
-      const { child, sawLine, sawLineTimes } = await startChild(scriptPath, dir);
+      const { child, sawLine, sawLineTimes } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
+      });
       try {
         await sawLine("approve-each mode on");
 
@@ -4299,7 +4369,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-profile-new-traversal.mjs");
       writeFileSync(scriptPath, childScriptBare(dir));
 
-      const { child, sawLine } = await startChild(scriptPath, dir);
+      const { child, sawLine } = await startChild(scriptPath, dir, { dismissSplash: true });
       try {
         await sawLine("approve-each mode on");
 
@@ -4320,7 +4390,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-profile-new-cleared.mjs");
       writeFileSync(scriptPath, childScriptBare(dir));
 
-      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir);
+      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
+      });
       try {
         await sawLine("approve-each mode on");
 
@@ -4344,9 +4416,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
   });
 
   describe("welcome splash", () => {
-    test("the splash renders on a launch with an already-configured provider key, not just a first run", async () => {
+    test("the splash renders on idle with an already-configured provider key, not just a first run", async () => {
       const scriptPath = join(dir, "child-splash-existing-key.mjs");
-      writeFileSync(scriptPath, childScriptSetup(dir));
+      writeFileSync(scriptPath, childScriptSetup(dir, {}, []));
 
       const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir, {
         dismissSplash: false,
@@ -4361,7 +4433,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
         await wait100ms();
         child.stdin?.write("\r");
 
-        await sawLine("RUNLOOP_READY");
+        await sawLine("approve-each mode on");
         expect(rawOccurrences("Sign in with /login, or create an account with /signup")).toBe(0);
       } finally {
         child.kill("SIGKILL");
@@ -4371,7 +4443,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
     test("an already-authenticated user sees only Continue, not Log in / Sign up", async () => {
       seedAuth(dir);
       const scriptPath = join(dir, "child-splash-authenticated.mjs");
-      writeFileSync(scriptPath, childScriptSetup(dir));
+      writeFileSync(scriptPath, childScriptSetup(dir, {}, []));
 
       const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir, {
         dismissSplash: false,
@@ -4390,7 +4462,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
 
     test("selecting Log in from the splash opens the same device-flow panel /login uses, and a successful login still falls through to the normal flow", async () => {
       const scriptPath = join(dir, "child-splash-login.mjs");
-      writeFileSync(scriptPath, childScriptAuth(dir));
+      writeFileSync(scriptPath, childScriptAuth(dir, []));
 
       const { child, sawLine } = await startChild(scriptPath, dir, { dismissSplash: false });
       try {
@@ -4399,7 +4471,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
         child.stdin?.write("\r");
         await sawLine("ABCD-1234");
 
-        await sawLine("RUNLOOP_READY");
+        await sawLine("approve-each mode on");
       } finally {
         child.kill("SIGKILL");
       }
@@ -4407,7 +4479,7 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
 
     test("the splash appears ahead of the mandatory /setup panel for a zero-key user, and Continue does not skip /setup", async () => {
       const scriptPath = join(dir, "child-splash-zero-key.mjs");
-      writeFileSync(scriptPath, childScriptGuidedSetup(dir));
+      writeFileSync(scriptPath, childScriptGuidedSetup(dir, []));
 
       const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir, {
         dismissSplash: false,
@@ -4433,15 +4505,11 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
     test("a logged-in user with zero local keys continues past splash into the main TUI, not /setup", async () => {
       seedAuth(dir);
       const scriptPath = join(dir, "child-splash-logged-in-zero-keys.mjs");
-      writeFileSync(scriptPath, childScriptLoggedInZeroKeys(dir));
+      writeFileSync(scriptPath, childScriptLoggedInZeroKeys(dir, []));
 
-      const { child, sawLine, rawOccurrences, lastFrame, sawInFrameTimes } = await startChild(
-        scriptPath,
-        dir,
-        {
-          dismissSplash: false,
-        },
-      );
+      const { child, sawLine, rawOccurrences, lastFrame } = await startChild(scriptPath, dir, {
+        dismissSplash: false,
+      });
       try {
         await sawLine(SPLASH_MARK);
         await sawLine("> Continue");
@@ -4449,11 +4517,37 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
         expect(rawOccurrences("openrouter")).toBe(0);
         child.stdin?.write("\r");
 
-        await sawLine("RUNLOOP_READY");
+        await sawLine("approve-each mode on");
         expect(rawOccurrences("/setup — provider API keys")).toBe(0);
-        await sawInFrameTimes("done ·", 1);
         expect(lastFrame()).toContain(" · seri");
         expect(lastFrame()).not.toContain("openrouter");
+      } finally {
+        child.kill("SIGKILL");
+      }
+    }, 60_000);
+
+    test("an argv task never paints the splash and reaches the turn without Esc", async () => {
+      const scriptPath = join(dir, "child-task-no-splash.mjs");
+      writeFileSync(scriptPath, childScriptSetup(dir));
+
+      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir);
+      try {
+        await sawLine("RUNLOOP_READY");
+        expect(rawOccurrences("Esc continue")).toBe(0);
+      } finally {
+        child.kill("SIGKILL");
+      }
+    }, 60_000);
+
+    test("a zero-key argv task still mounts /setup and never paints the splash", async () => {
+      const scriptPath = join(dir, "child-task-zero-key-setup.mjs");
+      writeFileSync(scriptPath, childScriptGuidedSetup(dir));
+
+      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir);
+      try {
+        await sawLine("/setup — provider API keys");
+        expect(rawOccurrences(SPLASH_MARK)).toBe(0);
+        expect(rawOccurrences("Esc continue")).toBe(0);
       } finally {
         child.kill("SIGKILL");
       }
@@ -4483,7 +4577,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-continue-answered.mjs");
       writeFileSync(scriptPath, childScriptContinue(dir));
 
-      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir);
+      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
+      });
       try {
         await sawLine("read-only mode on");
         await wait100ms();
@@ -4499,7 +4595,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
       const scriptPath = join(dir, "child-continue-pending.mjs");
       writeFileSync(scriptPath, childScriptContinue(dir));
 
-      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir);
+      const { child, sawLine, rawOccurrences } = await startChild(scriptPath, dir, {
+        dismissSplash: true,
+      });
       try {
         await sawLine("RUNLOOP_READY");
         expect(rawOccurrences("RUNLOOP_READY")).toBe(1);
@@ -4994,7 +5092,9 @@ describe.skipIf(process.platform === "win32")("the Ink TUI on a real terminal", 
         let messages: { role: string }[] = [];
         do {
           messages = loadSession(sessionId, sessionsDir).messages as { role: string }[];
-        } while (messages.length < 5 && Date.now() < deadline);
+          if (messages.length >= 5) break;
+          await new Promise((r) => setTimeout(r, 20));
+        } while (Date.now() < deadline);
 
         const adjacent = messages.filter(
           (message, index) =>

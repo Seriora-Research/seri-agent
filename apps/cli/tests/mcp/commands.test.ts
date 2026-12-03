@@ -10,9 +10,17 @@ import {
   mcpLoginLine,
   mcpPanelRows,
   mcpStatusWord,
+  mcpTrustWord,
 } from "../../src/mcp/commands";
+import { McpEndpoint } from "../../src/mcp/endpoint";
 import { loadMcpRegistry, writeCatalogCache } from "../../src/mcp/registry";
 import type { McpEntry, McpRegistry, McpToolInfo } from "../../src/mcp/types";
+
+function endpoint(raw: string): McpEndpoint {
+  const parsed = McpEndpoint.tryParse(raw);
+  if (parsed === undefined) throw new Error("expected the test url to parse");
+  return parsed;
+}
 
 let roots: string[] = [];
 
@@ -50,7 +58,7 @@ function entry(overrides: Partial<McpEntry["spec"]> = {}, catalog?: McpEntry["ca
   return {
     spec: {
       name: "exa",
-      url: "https://mcp.exa.ai/mcp",
+      url: endpoint("https://mcp.exa.ai/mcp"),
       headers: {},
       source: "project",
       filePath: "x/servers.yaml",
@@ -202,6 +210,17 @@ describe("mcpPanelRows", () => {
   });
 });
 
+describe("mcpTrustWord", () => {
+  test("an idle server with no catalog is pending review", () => {
+    expect(mcpTrustWord(entry(), { state: "idle" })).toBe("pending review");
+  });
+
+  test("a cataloged idle server still connects on first use", () => {
+    const catalog = { server: "exa", fetchedAt: new Date().toISOString(), tools: [tool()] };
+    expect(mcpTrustWord(entry({}, catalog), { state: "idle" })).toBe("idle, connects on first use");
+  });
+});
+
 describe("decideMcpCommand: list", () => {
   test("an empty registry points at /mcp add", () => {
     const { lines } = decideMcpCommand(["list"], {
@@ -230,9 +249,7 @@ describe("decideMcpCommand: list", () => {
     expect(lines.find((l) => l.includes("exa"))).toContain(
       "idle, connects on first use, 1 tool cached",
     );
-    expect(lines.find((l) => l.includes("notion"))).toBe(
-      "notion  user  idle, connects on first use",
-    );
+    expect(lines.find((l) => l.includes("notion"))).toBe("notion  user  pending review");
   });
 
   test("a server whose pool status is failed reports unreachable, not idle", () => {
@@ -344,6 +361,20 @@ describe("decideMcpCommand: add", () => {
     expect(existsSync(join(configDir, "mcp", "servers.yaml"))).toBe(false);
   });
 
+  test("a rejected http url does not print a query token", () => {
+    const { configDir } = makeTree({});
+    const { lines } = decideMcpCommand(["add", "exa", "http://host/mcp?token=SECRET"], {
+      registry: new Map(),
+      configDir,
+      worktree: "w",
+      clients: createMcpClients(),
+    });
+    const text = lines.join("\n");
+    expect(text).toContain("https");
+    expect(text).not.toContain("SECRET");
+    expect(existsSync(join(configDir, "mcp", "servers.yaml"))).toBe(false);
+  });
+
   test("rejects a bad name without writing anything", () => {
     const { configDir } = makeTree({});
     const registry: McpRegistry = new Map();
@@ -378,9 +409,7 @@ describe("decideMcpCommand: add", () => {
     expect(change).toEqual({ kind: "added", entry: expect.anything() });
     if (change?.kind === "added") registry.set(change.entry.spec.name, change.entry);
 
-    expect(decideMcpCommand(["list"], deps).lines).toEqual([
-      "exa  user  idle, connects on first use",
-    ]);
+    expect(decideMcpCommand(["list"], deps).lines).toEqual(["exa  user  pending review"]);
     const rows = mcpPanelRows(registry, deps.clients, worktree);
     expect(rows.filter((row) => row.kind === "server").map((row) => row.name)).toEqual(["exa"]);
   });

@@ -15,7 +15,8 @@ import {
   type DialFn,
   type McpClientHandle,
 } from "../../src/mcp/client";
-import { toolFingerprint, writeCatalogCache } from "../../src/mcp/registry";
+import { McpEndpoint } from "../../src/mcp/endpoint";
+import { serverIdentity, toolFingerprint, writeCatalogCache } from "../../src/mcp/registry";
 import { type McpToolInfo, mcpGrantKey } from "../../src/mcp/types";
 import { permissionsPath } from "../../src/permissions/store";
 import {
@@ -26,8 +27,14 @@ import {
   loadOrCreateSession,
   type PreparedRun,
   prepareSession,
+  type RunStart,
+  runStart,
+  WELCOME_SPLASH_FOR_START,
+  wantsWelcomeSplash,
 } from "../../src/runtime/prepare";
 import { SessionDatabase } from "../../src/session/database";
+import { loadSession, saveSession } from "../../src/session/session";
+import { ToolSpawnEnv } from "../../src/tools/toolSpawnEnv";
 import { expectDedicatedFileTools, expectNoBashFirstSteer } from "../agents/bashFirstSteer";
 
 const execOpts: ToolExecutionOptions<Record<string, unknown>> = {
@@ -68,6 +75,49 @@ describe("explicit session cwd", () => {
     expect(process.cwd()).toBe(original);
   });
 
+  test("a new session without --continue has no prior skill tool calls even when another session in the store does", () => {
+    const sessionDir = makeDir();
+    const configDir = makeDir();
+    const sessionsDir = join(configDir, "sessions");
+    const stubs = () => ({ skills: new Map(), rules: new Map(), hooks: { registry: new Map() } });
+    saveSession(
+      {
+        id: "prior",
+        cwd: sessionDir,
+        systemPrompt: "",
+        permissionMode: "auto",
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "toolu_PRIOR",
+                toolName: "skill",
+                input: { name: "run" },
+              },
+            ],
+          },
+        ],
+      },
+      sessionsDir,
+    );
+
+    const { session } = loadOrCreateSession(
+      false,
+      undefined,
+      sessionsDir,
+      loadAgentsFile,
+      configDir,
+      sessionDir,
+      stubs,
+    );
+    expect(session.id).not.toBe("prior");
+    expect(session.messages).toEqual([]);
+    expect(JSON.stringify(session)).not.toContain("toolu_PRIOR");
+    expect(JSON.stringify(loadSession("prior", sessionsDir))).toContain("toolu_PRIOR");
+  });
+
   test("checkpointed tools read relative paths from the session cwd", async () => {
     const sessionDir = makeDir();
     const storeDir = makeDir();
@@ -77,6 +127,7 @@ describe("explicit session cwd", () => {
       worktree: sessionDir,
       sessionId: "sess",
       cwd: sessionDir,
+      env: ToolSpawnEnv.inherited,
       verifyConfig: loadVerifyConfig(sessionDir),
       onWarning: () => {},
     });
@@ -125,6 +176,7 @@ describe("prepareSession + mcp", () => {
       permissionsDir,
       configDir: tmpConfigRoot,
       cwd,
+      env: ToolSpawnEnv.inherited,
     };
   }
 
@@ -160,11 +212,64 @@ describe("prepareSession + mcp", () => {
     expect(entry?.catalog).toBeUndefined();
   });
 
+  test("an unreviewed MCP server is announced at startup and stays uncataloged", async () => {
+    writeGlobalServer("ghost", "https://127.0.0.1:1/mcp");
+    const result = await prepareSession(baseCtx(makeDir()), deps, false, true);
+    const prepared = result as PreparedRun;
+    expect(prepared.mcp.get("ghost")?.catalog).toBeUndefined();
+    expect(
+      prepared.preMountMessages.some(
+        (message) =>
+          message.text.includes("MCP servers pending review (ghost)") &&
+          message.text.includes("not started"),
+      ),
+    ).toBe(true);
+  });
+
+  test("a trusted server plus a new unreviewed server announces only the new one", async () => {
+    const dir = join(mcpConfigDirFor(tmpConfigRoot), "mcp");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "servers.yaml"),
+      `servers:
+  exa:
+    url: https://mcp.exa.ai/mcp
+  ghost:
+    url: https://127.0.0.1:1/mcp
+`,
+    );
+    writeCatalogCache(mcpConfigDirFor(tmpConfigRoot), {
+      server: "exa",
+      identity: serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: {} }),
+      fetchedAt: new Date().toISOString(),
+      tools: [
+        {
+          name: "web_search",
+          toolName: "mcp_exa_web_search",
+          description: "Search.",
+          inputSchema: {},
+        },
+      ],
+    });
+    const result = await prepareSession(baseCtx(makeDir()), deps, false, true);
+    const prepared = result as PreparedRun;
+    expect(prepared.mcp.get("exa")?.catalog).toBeDefined();
+    expect(prepared.mcp.get("ghost")?.catalog).toBeUndefined();
+    const notices = prepared.preMountMessages.filter((message) =>
+      message.text.includes("MCP servers pending review"),
+    );
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.text).toContain("ghost");
+    expect(notices[0]?.text).not.toContain("exa");
+  });
+
   test("skipPermissions seeds the outside-cwd latch for this run only", async () => {
     const attended = (await prepareSession(baseCtx(makeDir()), deps, false, false)) as PreparedRun;
     expect(attended.outsideConsent?.current).toBe("unasked");
+    expect(attended.compactionHold?.current).toEqual({ status: "open" });
     const skipped = (await prepareSession(baseCtx(makeDir()), deps, true, false)) as PreparedRun;
     expect(skipped.outsideConsent?.current).toBe("allowed-this-run");
+    expect(skipped.compactionHold?.current).toEqual({ status: "open" });
   });
 
   test("a stored MCP grant whose digest matches the session catalog enters allowedTools as the bare name", async () => {
@@ -177,6 +282,7 @@ describe("prepareSession + mcp", () => {
     };
     writeCatalogCache(mcpConfigDirFor(tmpConfigRoot), {
       server: "exa",
+      identity: serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: {} }),
       fetchedAt: new Date().toISOString(),
       tools: [tool],
     });
@@ -205,6 +311,7 @@ describe("prepareSession + mcp", () => {
     };
     writeCatalogCache(mcpConfigDirFor(tmpConfigRoot), {
       server: "exa",
+      identity: serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: {} }),
       fetchedAt: new Date().toISOString(),
       tools: [changedTool],
     });
@@ -378,6 +485,7 @@ describe("bindSession + mcp", () => {
       permissionsDir,
       configDir: tmpConfigRoot,
       cwd: makeDir(),
+      env: ToolSpawnEnv.inherited,
     };
     const result = await prepareSession(
       ctx,
@@ -397,23 +505,27 @@ describe("bindSession + mcp", () => {
 
   test("bindSession closes the previous mcp clients before installing a fresh pool", async () => {
     const prepared = await freshPrepared();
-    let closeCalls = 0;
+    let closed = false;
+    let newPoolWhileClosing = false;
     const dial: DialFn = async () => {
       const handle: McpClientHandle = {
         listTools: async () => [],
         callTool: async () => "",
         close: async () => {
-          closeCalls++;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          closed = true;
         },
       };
       return handle;
     };
     const warmClients = createMcpClients(dial);
+    const ghostUrl = McpEndpoint.tryParse("https://127.0.0.1:1/mcp");
+    if (ghostUrl === undefined) throw new Error("expected the test url to parse");
     await callMcpTool(
       warmClients,
       {
         name: "ghost",
-        url: "https://127.0.0.1:1/mcp",
+        url: ghostUrl,
         headers: {},
         source: "project",
         filePath: "x",
@@ -423,17 +535,19 @@ describe("bindSession + mcp", () => {
     );
     prepared.mcpClients = warmClients;
 
-    bindSession(
+    const rebound = bindSession(
       prepared,
       { ...prepared.session, id: "next" },
       mcpConfigDirFor(tmpConfigRoot),
       permissionsDir,
+      ToolSpawnEnv.inherited,
       () => {},
     );
+    if (prepared.mcpClients !== warmClients && !closed) newPoolWhileClosing = true;
+    await rebound;
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    expect(closeCalls).toBe(1);
+    expect(closed).toBe(true);
+    expect(newPoolWhileClosing).toBe(false);
     expect(prepared.mcpClients).not.toBe(warmClients);
     expect(prepared.mcpClients.handles.size).toBe(0);
   });
@@ -457,6 +571,7 @@ describe("bindSession + mcp", () => {
     };
     writeCatalogCache(configDir, {
       server: "exa",
+      identity: serverIdentity({ url: "https://mcp.exa.ai/mcp", headers: {} }),
       fetchedAt: new Date().toISOString(),
       tools: [tool],
     });
@@ -466,10 +581,49 @@ describe("bindSession + mcp", () => {
       `global:\n  - ${mcpGrantKey(tool.toolName, toolFingerprint(tool))}\nprojects: {}\n`,
     );
 
-    bindSession(prepared, { ...prepared.session, id: "next" }, configDir, permissionsDir, () => {});
+    await bindSession(
+      prepared,
+      { ...prepared.session, id: "next" },
+      configDir,
+      permissionsDir,
+      ToolSpawnEnv.inherited,
+      () => {},
+    );
 
     expect(prepared.mcp.get("exa")).toBeDefined();
     expect(prepared.allowedTools).toContain("mcp_exa_web_search");
+  });
+
+  test("bindSession expands MCP headers from the turn env", async () => {
+    const original = process.env.SERI_TEST_MCP_TOKEN;
+    process.env.SERI_TEST_MCP_TOKEN = "a";
+    try {
+      const prepared = await freshPrepared();
+      const configDir = mcpConfigDirFor(tmpConfigRoot);
+      mkdirSync(join(configDir, "mcp"), { recursive: true });
+      writeFileSync(
+        join(configDir, "mcp", "servers.yaml"),
+        [
+          "servers:",
+          "  probe:",
+          "    url: https://mcp.probe.test/mcp",
+          "    headers:",
+          "      Authorization: Bearer ${env:SERI_TEST_MCP_TOKEN}",
+          "",
+        ].join("\n"),
+      );
+      await bindSession(
+        prepared,
+        { ...prepared.session, id: "next" },
+        configDir,
+        permissionsDir,
+        ToolSpawnEnv.exactly({ SERI_TEST_MCP_TOKEN: "b" }),
+        () => {},
+      );
+      expect(prepared.mcp.get("probe")?.spec.headers.Authorization).toBe("Bearer b");
+    } finally {
+      restoreEnv("SERI_TEST_MCP_TOKEN", original);
+    }
   });
 
   test("bindSession reloads path denials from disk", async () => {
@@ -480,11 +634,12 @@ describe("bindSession + mcp", () => {
       permissionsPath(permissionsDir),
       "global: []\nprojects: {}\ndeny:\n  - grep(/hidden/**)\n",
     );
-    bindSession(
+    await bindSession(
       prepared,
       { ...prepared.session, id: "next" },
       mcpConfigDirFor(tmpConfigRoot),
       permissionsDir,
+      ToolSpawnEnv.inherited,
       () => {},
     );
     expect(prepared.pathDenials).toEqual([{ tool: "grep", pattern: "/hidden/**" }]);
@@ -498,11 +653,12 @@ describe("bindSession + mcp", () => {
       permissionsPath(permissionsDir),
       "global: []\nprojects: {}\nautoModeOnBlock: ask\n",
     );
-    bindSession(
+    await bindSession(
       prepared,
       { ...prepared.session, id: "next" },
       mcpConfigDirFor(tmpConfigRoot),
       permissionsDir,
+      ToolSpawnEnv.inherited,
       () => {},
     );
     expect(prepared.autoModeOnBlock).toBe("ask");
@@ -518,6 +674,7 @@ describe("bindSession + mcp", () => {
       permissionsDir,
       configDir: tmpConfigRoot,
       cwd: makeDir(),
+      env: ToolSpawnEnv.inherited,
     };
     const result = await prepareSession(
       ctx,
@@ -645,5 +802,31 @@ describe("gatewayNotice", () => {
     expect(gatewayNotice(route, "groq")).toBe(
       "routing openai/gpt-oss-120b on your seri plan — no Groq key configured",
     );
+  });
+});
+
+describe("wantsWelcomeSplash", () => {
+  test("idle shows splash", () => {
+    expect(wantsWelcomeSplash("idle")).toBe(true);
+  });
+
+  test("resume shows splash", () => {
+    expect(wantsWelcomeSplash("resume")).toBe(true);
+  });
+
+  test("task skips splash", () => {
+    expect(wantsWelcomeSplash("task")).toBe(false);
+  });
+
+  test("table keys match every RunStart", () => {
+    const keys = Object.keys(WELCOME_SPLASH_FOR_START).sort();
+    const starts: RunStart[] = ["idle", "resume", "task"];
+    expect(keys).toEqual([...starts].sort());
+  });
+
+  test("runStart prefers non-empty taskText over resuming", () => {
+    expect(runStart({ taskText: "keep going", resuming: true } as RunContext)).toBe("task");
+    expect(runStart({ taskText: "", resuming: true } as RunContext)).toBe("resume");
+    expect(runStart({ taskText: "", resuming: false } as RunContext)).toBe("idle");
   });
 });

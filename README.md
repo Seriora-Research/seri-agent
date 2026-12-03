@@ -28,10 +28,10 @@ repository; general assistant work is a planned direction.
   the TUI plan-mode overlay, not a subagent.
 - **Persistent memory.** After a turn, an archivist can stage facts to `MEMORY.md`/`USER.md`
   outside the repo. `/memory` reviews them; nothing is applied silently.
-- **Six providers in one harness.** Groq, OpenRouter, Anthropic, OpenAI, Google, and xAI.
-  Switch with `/model` mid-session without losing context.
+- **Seven providers in one harness.** Groq, OpenRouter, Vercel AI Gateway, Anthropic, OpenAI,
+  Google, and xAI. Switch with `/model` mid-session without losing context.
 - **Three ways to pay, including consumer subscriptions.** A BYOK API key, a hosted seri
-  account (`/login`), or a **Grok** or **ChatGPT (Codex)** subscription from `/setup`. Keys and
+  account (`/login`), or a **Grok** or **ChatGPT** subscription from `/setup`. Keys and
   subscriptions live side by side in the same session.
 - **Extensibility without a source change.** Agents, skills, rules, MCP servers, and hooks are
   files you drop in `.seri/` (this project) or under your profile (every project).
@@ -42,8 +42,11 @@ repository; general assistant work is a planned direction.
   messages so the conversation fits the context window. Local trajectory recording
   (`/trajectory`) is on by default — the research substrate, not an evolution loop.
 - **A local daemon.** `seri serve` starts a loopback daemon for the profile; `seri exec <task>`
-  runs one task through it. `seri doctor` prints a local health report. `seri update` replaces an
-  installed binary from GitHub Releases.
+  runs one task through it. Scheduled fires and `seri exec` sessions age out of `seri.db` after
+  `SERI_TRAJECTORY_RETENTION_DAYS` (default 30). The schedule row stays; TUI transcripts are not
+  pruned. `GET /v1/schedules/:id/runs` then shows only that window. Hosted portal `/sessions` is
+  WorkOS login sessions, not this file. `seri doctor` prints a local health report. `seri update`
+  replaces an installed binary from GitHub Releases.
 
 ## Providers and how you pay
 
@@ -54,6 +57,7 @@ purpose: the same model can be reached by a key, a subscription, or a hosted acc
 | --- | --- | --- |
 | Groq | `groq` | `GROQ_API_KEY` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
+| Vercel AI Gateway | `vercel` | `AI_GATEWAY_API_KEY` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` |
 | OpenAI | `openai` | `OPENAI_API_KEY` |
 | Google | `google` | `GOOGLE_GENERATIVE_AI_API_KEY` |
@@ -62,16 +66,20 @@ purpose: the same model can be reached by a key, a subscription, or a hosted acc
 The provider is spelled `xai`, not `grok`. Grok is the model family; xAI is the company that
 serves it.
 
+OpenRouter and Vercel AI Gateway are peer aggregators. Configure either key, or both; neither
+is required for the other, and installing one does not replace the other. A hosted seri account
+still routes through OpenRouter — that is separate from a Vercel AI Gateway key you bring
+yourself.
+
 | How you pay | What it is |
 | --- | --- |
 | **Key** | your own API key for that provider (`/setup`, or the env var above) |
-| **Subscription** | a plan you already pay for — **seri** (`/login`, free / pro / max / ultra), **Grok** (SuperGrok / X Premium+) on xAI, or **ChatGPT / Codex** on OpenAI |
+| **Subscription** | a plan you already pay for — **seri** (`/login`, free / pro / max / ultra), **Grok** (SuperGrok / X Premium+) on xAI, or **ChatGPT** on OpenAI |
 | **Hosted** | the seri plan above: a seri account that routes on your behalf |
 
-`/setup` lists API keys and Subscriptions in one panel. seri, Grok, and Codex each appear as
-their own subscription row. Connect a Grok plan with a browser sign-in. Connect a ChatGPT plan
-by logging in with the Codex CLI (`codex login`); seri reads that login and does not host its
-own ChatGPT OAuth. Disconnect is local to this profile and leaves the login in place so you
+`/setup` lists API keys and Subscriptions in one panel. seri, Grok, and ChatGPT each appear as
+their own subscription row. Connect a Grok plan or a ChatGPT plan with a browser sign-in.
+Disconnect is local to this profile and leaves the remote login in place so you
 can switch back to the plan or to your own keys.
 
 A subscription and a metered key can both be present. For that vendor the subscription wins, and
@@ -84,7 +92,7 @@ A pick whose next turn succeeds becomes the default for future sessions. If the 
 has no credential, seri reroutes to a configured provider that reaches the same model — native
 providers preferred over an aggregator — and says so once in the transcript.
 
-`SERI_PROVIDER` names which of the six `SERI_MODEL` is read against.
+`SERI_PROVIDER` names which of the seven `SERI_MODEL` is read against.
 
 ## Install
 
@@ -131,13 +139,13 @@ seri
 ```
 
 That opens the TUI. On a first run, guided setup asks how you want to pay: paste a provider
-key and pick a model, or connect a seri, Grok, or ChatGPT (Codex) subscription from `/setup`.
+key and pick a model, or connect a seri, Grok, or ChatGPT subscription from `/setup`.
 Signing into a hosted account on the welcome splash (`Log in` / `Sign up`) skips setup — the
 seri plan covers OpenRouter without a local key, and `/setup` lists it under Subscriptions
 with the plan name (free / pro / max / ultra). OpenRouter stays a normal API-key row for a
 key you bring yourself. Disconnecting the seri plan (without `/logout`) switches this
 profile back to your keys. Setting a key in the environment before you launch
-(`GROQ_API_KEY` or `XAI_API_KEY`, say) also skips setup.
+(`GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `AI_GATEWAY_API_KEY`, say) also skips setup.
 
 ```text
 seri <task>                   one-shot, non-interactive
@@ -149,6 +157,11 @@ seri exec <task>              run one task through an already-running daemon
 
 `--profile <name>` (or `SERI_PROFILE`) puts config, auth, permissions, sessions, and checkpoints
 under an isolated root.
+
+seri loads one `AGENTS.md` into the system prompt. It uses the nearest `AGENTS.md` from
+the working directory up to the git root (or only the working directory if it is not a
+git repo). If none exists, seri loads `~/.seri/AGENTS.md` when that file exists. The two
+are never merged. An `AGENTS.md` above the repo — including `~` — is ignored.
 
 ## Commands
 
@@ -168,8 +181,8 @@ Everything below is a slash command inside the session.
 | `/trajectory` | show or turn local trajectory recording on or off |
 | `/usage` | hosted allowance used |
 | `/exit` | end the session (or Ctrl-D) |
-| `/model` | open the model picker across all six providers and subscription routes |
-| `/setup` | add or replace a provider API key; connect or ignore seri, Grok, or Codex plans |
+| `/model` | open the model picker across all seven providers and subscription routes |
+| `/setup` | add or replace a provider API key; connect or ignore seri, Grok, or ChatGPT plans |
 | `/login` | sign in to a hosted seri account |
 | `/signup` | create a hosted seri account |
 | `/logout` | leave a hosted seri account |

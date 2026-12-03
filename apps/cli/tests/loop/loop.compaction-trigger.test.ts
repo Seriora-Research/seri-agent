@@ -2,8 +2,22 @@ import { describe, expect, test } from "bun:test";
 import { APICallError } from "@ai-sdk/provider";
 import type { ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { isContextOverflowError } from "../../src/loop/compaction";
-import { type LoopEvent, runLoop } from "../../src/loop/loop";
+import {
+  COMPACT_HISTORY_PREFIX,
+  estimateTokens,
+  isContextOverflowError,
+  maxMessageTokens,
+  requestOutputCap,
+  streamOutputCap,
+} from "../../src/loop/compaction";
+import {
+  COMPACTION_YIELD_LOW_MESSAGE,
+  OPEN_COMPACTION_HOLD,
+  triggerTokens,
+  watermarkTokens,
+} from "../../src/loop/compactionHold";
+import { createConversation, FULL_WINDOW, windowOf } from "../../src/loop/conversation";
+import { type LoopEvent, runLoop, usableInputTokens } from "../../src/loop/loop";
 import {
   collect,
   makeTools,
@@ -247,7 +261,7 @@ describe("runLoop compaction trigger", () => {
   });
 
   test("compacts on a later iteration when history estimate grows past threshold even though usage inputTokens stay tiny", async () => {
-    const fat = "x".repeat(8_000);
+    const fat = "x".repeat(3_200);
     const tools = makeTools(async () => fat);
     const model = new MockLanguageModelV4({
       doStream: [
@@ -261,7 +275,7 @@ describe("runLoop compaction trigger", () => {
       runLoop({
         model,
         tools,
-        messages: fatHistory(6, 8),
+        messages: fatHistory(6, 200),
         permissionMode: "auto",
         maxIterations: 2,
         contextWindowSize: 2_000,
@@ -276,7 +290,7 @@ describe("runLoop compaction trigger", () => {
   });
 
   test("compacts when assistant text, not a tool result, is what grows the estimate past threshold", async () => {
-    const fatText = "x".repeat(8_000);
+    const fatText = "x".repeat(3_000);
     const tools = makeTools(async () => "ok");
     const model = new MockLanguageModelV4({
       doStream: [
@@ -295,7 +309,7 @@ describe("runLoop compaction trigger", () => {
       runLoop({
         model,
         tools,
-        messages: fatHistory(6, 8),
+        messages: fatHistory(6, 200),
         permissionMode: "auto",
         maxIterations: 2,
         contextWindowSize: 2_000,
@@ -362,7 +376,7 @@ describe("runLoop compaction trigger", () => {
         maxIterations: laterTurns + 1,
         contextWindowSize: 10_000,
         compactionThreshold: 0.5,
-        preserveRecentTokens: 3_500,
+        preserveRecentTokens: watermarkTokens(triggerTokens(10_000, 0.5)) - 1_000,
       }),
     );
 
@@ -399,5 +413,480 @@ describe("runLoop compaction trigger", () => {
 
     expect(order[0]).toBe("archivist");
     expect(order).toContain("summarizer");
+  });
+
+  test("subtracts maxOutputTokens so a mid-band history compacts; the same history does not without it", async () => {
+    const messages = fatHistory(12, 1_200);
+    const withOutput = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+      doGenerate: async () => summaryGenerate(),
+    });
+    const compacted = await collect(
+      runLoop({
+        model: withOutput,
+        tools: {},
+        messages,
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 10_000,
+        maxOutputTokens: 4_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 200,
+      }),
+    );
+    expect(compacted.filter((e) => e.type === "compacted")).toHaveLength(1);
+    expect(withOutput.doGenerateCalls).toHaveLength(1);
+
+    const windowOnly = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+      doGenerate: async () => {
+        throw new Error("summarizer must not run");
+      },
+    });
+    const skipped = await collect(
+      runLoop({
+        model: windowOnly,
+        tools: {},
+        messages,
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 10_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 200,
+      }),
+    );
+    expect(skipped.filter((e) => e.type === "compacted")).toHaveLength(0);
+    expect(windowOnly.doGenerateCalls).toHaveLength(0);
+  });
+
+  test("maxOutputTokens at or above the window does not shrink usable input", async () => {
+    const messages = fatHistory(12, 1_200);
+    const model = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+      doGenerate: async () => {
+        throw new Error("summarizer must not run");
+      },
+    });
+
+    const events = await collect(
+      runLoop({
+        model,
+        tools: {},
+        messages,
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 10_000,
+        maxOutputTokens: 10_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 200,
+      }),
+    );
+
+    expect(events.filter((e) => e.type === "compacted")).toHaveLength(0);
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
+  test("catalog maxOutputTokens subtracts when opts omit window and output", async () => {
+    const messages = fatHistory(12, 1_200);
+    const model = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+      doGenerate: async () => summaryGenerate(),
+    });
+    const catalog = {
+      fetchedAt: "2026-01-01T00:00:00.000Z",
+      entries: [
+        {
+          id: "usable-input-model",
+          provider: "groq" as const,
+          displayName: "Usable Input Model",
+          family: "test",
+          contextWindow: 10_000,
+          maxOutputTokens: 4_000,
+          toolCall: true,
+          reasoning: false,
+          pricing: undefined,
+        },
+      ],
+    };
+
+    const events = await collect(
+      runLoop({
+        model,
+        tools: {},
+        messages,
+        permissionMode: "auto",
+        maxIterations: 1,
+        provider: "groq",
+        modelId: "usable-input-model",
+        catalog,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 200,
+      }),
+    );
+
+    expect(events.filter((e) => e.type === "compacted")).toHaveLength(1);
+    expect(model.doGenerateCalls).toHaveLength(1);
+  });
+
+  test("a low-yield pass arms a hold so 10 later turns do not compact again", async () => {
+    const laterTurns = 10;
+    const tools = makeTools(async () => "y".repeat(400));
+    const model = new MockLanguageModelV4({
+      doStream: [
+        ...Array.from({ length: laterTurns }, (_, i) =>
+          streamResult(
+            toolCallChunks(`call-${i}`, "write_file", { path: `f${i}.txt` }, usage(5, 5)),
+          ),
+        ),
+        streamResult(textOnlyChunks("done")),
+      ],
+      doGenerate: async () => summaryGenerate(),
+    });
+
+    const events = await collect(
+      runLoop({
+        model,
+        tools,
+        messages: fatHistory(24, 2_000),
+        permissionMode: "auto",
+        maxIterations: laterTurns + 1,
+        contextWindowSize: 10_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 4_750,
+      }),
+    );
+
+    expect(events.filter((e) => e.type === "compacted")).toHaveLength(1);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    const held = events.filter(
+      (e): e is Extract<LoopEvent, { type: "compaction-held" }> => e.type === "compaction-held",
+    );
+    expect(held).toHaveLength(1);
+    expect(held[0]?.reason).toBe("yield-low");
+    expect(held[0]?.message).toBe(COMPACTION_YIELD_LOW_MESSAGE);
+    const lastUpdate = events
+      .filter(
+        (e): e is Extract<LoopEvent, { type: "messages-updated" }> => e.type === "messages-updated",
+      )
+      .at(-1);
+    if (lastUpdate === undefined) throw new Error("no messages-updated event");
+    expect(
+      estimateTokens(windowOf(createConversation(lastUpdate.messages, lastUpdate.compact))),
+    ).toBeGreaterThanOrEqual(5_000);
+  });
+
+  test("an overflow compact still runs while auto-compaction is held", async () => {
+    let streamAttempts = 0;
+    const messages = fatHistory(12, 80);
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        streamAttempts++;
+        if (streamAttempts === 1) {
+          throw new Error("This model's maximum context length was exceeded");
+        }
+        return streamResult(textOnlyChunks("recovered"));
+      },
+      doGenerate: async () => summaryGenerate(),
+    });
+
+    const events = await collect(
+      runLoop({
+        model,
+        tools: {},
+        messages,
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 100_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 80,
+        compactionHold: {
+          current: {
+            status: "held",
+            reason: "yield-low",
+            remainingTurns: 10,
+            tokensAtArm: 90_000,
+          },
+        },
+      }),
+    );
+
+    expect(streamAttempts).toBe(2);
+    expect(events.filter((e) => e.type === "compacted")).toHaveLength(1);
+    expect(events.some((e) => e.type === "text-delta" && e.text === "recovered")).toBe(true);
+  });
+
+  test("a shared hold box skips compact on a later runLoop", async () => {
+    const holdBox = { current: OPEN_COMPACTION_HOLD };
+    const tools = makeTools(async () => "y".repeat(400));
+    const firstModel = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("first")),
+      doGenerate: async () => summaryGenerate(),
+    });
+    const first = await collect(
+      runLoop({
+        model: firstModel,
+        tools,
+        messages: fatHistory(24, 2_000),
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 10_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 4_750,
+        compactionHold: holdBox,
+      }),
+    );
+    expect(first.filter((e) => e.type === "compacted")).toHaveLength(1);
+    expect(holdBox.current.status).toBe("held");
+    const snapshot = first
+      .filter(
+        (e): e is Extract<LoopEvent, { type: "messages-updated" }> => e.type === "messages-updated",
+      )
+      .at(-1);
+    if (snapshot === undefined) throw new Error("no messages-updated event");
+
+    const laterTurns = 10;
+    const secondModel = new MockLanguageModelV4({
+      doStream: Array.from({ length: laterTurns }, (_, i) =>
+        streamResult(toolCallChunks(`call-${i}`, "write_file", { path: `g${i}.txt` }, usage(5, 5))),
+      ),
+      doGenerate: async () => summaryGenerate(),
+    });
+    const second = await collect(
+      runLoop({
+        model: secondModel,
+        tools,
+        messages: snapshot.messages,
+        compact: snapshot.compact,
+        permissionMode: "auto",
+        maxIterations: laterTurns,
+        contextWindowSize: 10_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 4_750,
+        compactionHold: holdBox,
+      }),
+    );
+    expect(second.filter((e) => e.type === "compacted")).toHaveLength(0);
+    expect(secondModel.doGenerateCalls).toHaveLength(0);
+    expect(second.filter((e) => e.type === "compaction-held")).toHaveLength(0);
+  });
+
+  test("provider usage still over the watermark holds after a compact the estimate treated as recovered", async () => {
+    const laterTurns = 4;
+    const tools = makeTools(async () => "ok");
+    const model = new MockLanguageModelV4({
+      doStream: [
+        ...Array.from({ length: laterTurns }, (_, i) =>
+          streamResult(
+            toolCallChunks(`call-${i}`, "write_file", { path: `h${i}.txt` }, usage(5_500, 5)),
+          ),
+        ),
+        streamResult(textOnlyChunks("done")),
+      ],
+      doGenerate: async () => summaryGenerate(),
+    });
+    const events = await collect(
+      runLoop({
+        model,
+        tools,
+        messages: fatHistory(24, 2_000),
+        permissionMode: "auto",
+        maxIterations: laterTurns + 1,
+        contextWindowSize: 10_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 200,
+      }),
+    );
+    expect(events.filter((e) => e.type === "compacted")).toHaveLength(1);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    const held = events.filter((e) => e.type === "compaction-held");
+    expect(held).toHaveLength(1);
+  });
+});
+
+describe("usableInputTokens", () => {
+  test("returns the advertised window when output is missing, zero, or at least the window", () => {
+    expect(usableInputTokens(100, undefined)).toBe(100);
+    expect(usableInputTokens(100, 0)).toBe(100);
+    expect(usableInputTokens(100, 100)).toBe(100);
+    expect(usableInputTokens(100, 200)).toBe(100);
+  });
+
+  test("subtracts a smaller positive output from the window", () => {
+    expect(usableInputTokens(100, 30)).toBe(70);
+  });
+});
+
+describe("streamOutputCap", () => {
+  test("clamps an advertised cap above 32000", () => {
+    expect(streamOutputCap(128_000)).toBe(32_000);
+  });
+
+  test("keeps an advertised cap at or below 32000", () => {
+    expect(streamOutputCap(8_000)).toBe(8_000);
+    expect(streamOutputCap(32_000)).toBe(32_000);
+  });
+
+  test("sends 32000 when advertised output is missing or not a positive finite number", () => {
+    expect(streamOutputCap(undefined)).toBe(32_000);
+    expect(streamOutputCap(0)).toBe(32_000);
+    expect(streamOutputCap(-1)).toBe(32_000);
+    expect(streamOutputCap(Number.NaN)).toBe(32_000);
+  });
+});
+
+describe("requestOutputCap", () => {
+  test("sends the advertised catalog cap without a 32000 clamp", () => {
+    expect(requestOutputCap(128_000)).toBe(128_000);
+    expect(requestOutputCap(8_000)).toBe(8_000);
+  });
+
+  test("sends 32000 when advertised output is missing or not a positive finite number", () => {
+    expect(requestOutputCap(undefined)).toBe(32_000);
+    expect(requestOutputCap(0)).toBe(32_000);
+    expect(requestOutputCap(-1)).toBe(32_000);
+    expect(requestOutputCap(Number.NaN)).toBe(32_000);
+  });
+});
+
+describe("runLoop compaction summary validation", () => {
+  test("a reasoning-only summarizer fails compaction and leaves the window uncompacted", async () => {
+    const messages = fatHistory(12, 400);
+    const archiveBefore = structuredClone(messages);
+    const model = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+      doGenerate: async () => ({
+        content: [{ type: "reasoning", text: "Let me plan the sections first." }],
+        finishReason: { unified: "stop" as const, raw: undefined },
+        usage: usage(20, 10),
+        warnings: [],
+      }),
+    });
+
+    const events = await collect(
+      runLoop({
+        model,
+        tools: {},
+        messages,
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 2_000,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 200,
+      }),
+    );
+
+    const error = events.find((e) => e.type === "error");
+    expect(error?.error).toMatch(/compaction/i);
+    expect(events.filter((e) => e.type === "compacted")).toHaveLength(0);
+    expect(model.doGenerateCalls).toHaveLength(2);
+
+    const updated = events.filter(
+      (e): e is Extract<LoopEvent, { type: "messages-updated" }> => e.type === "messages-updated",
+    );
+    for (const event of updated) {
+      expect(event.compact ?? FULL_WINDOW).toEqual(FULL_WINDOW);
+      expect(event.messages.slice(0, archiveBefore.length)).toEqual(archiveBefore);
+      expect(
+        event.messages.some((message) => {
+          if (message.role !== "user" || typeof message.content !== "string") return false;
+          return message.content.startsWith(COMPACT_HISTORY_PREFIX);
+        }),
+      ).toBe(false);
+    }
+    expect(events.at(-1)?.type).toBe("done");
+  });
+});
+
+const OVERSIZED_SENTINEL = "SENTINEL_MIDDLE";
+
+function oversizedPaste(): string {
+  return `${"a".repeat(100_000)}${OVERSIZED_SENTINEL}${"b".repeat(100_000)}`;
+}
+
+function promptText(prompt: unknown): string {
+  return JSON.stringify(prompt);
+}
+
+function updatedTrimmedUser(events: LoopEvent[]): ModelMessage | undefined {
+  const updated = events.filter(
+    (event): event is Extract<LoopEvent, { type: "messages-updated" }> =>
+      event.type === "messages-updated",
+  );
+  const last = updated.at(-1);
+  return last?.messages.find(
+    (entry) =>
+      entry.role === "user" && JSON.stringify(entry.content).includes("characters omitted"),
+  );
+}
+
+function updatedUserText(events: LoopEvent[]): string {
+  const message = updatedTrimmedUser(events);
+  return message === undefined ? "" : JSON.stringify(message.content);
+}
+
+describe("runLoop oversized messages", () => {
+  test("a single user paste larger than the window is trimmed, then the turn finishes", async () => {
+    const paste = oversizedPaste();
+    const model = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+      doGenerate: async () => {
+        throw new Error("summarizer must not run");
+      },
+    });
+
+    const events = await collect(
+      runLoop({
+        model,
+        tools: {},
+        messages: [{ role: "user", content: paste }],
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 8_192,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 6_000,
+      }),
+    );
+
+    const trimmed = events.filter((event) => event.type === "message-trimmed");
+    expect(trimmed).toHaveLength(1);
+    expect(events.at(-1)).toEqual({ type: "done", reason: "no-tool-call" });
+    const kept = updatedTrimmedUser(events);
+    expect(kept).toBeDefined();
+    if (kept !== undefined) {
+      expect(estimateTokens(kept)).toBeLessThanOrEqual(maxMessageTokens(8_192));
+    }
+    expect(updatedUserText(events)).toContain("characters omitted");
+    expect(updatedUserText(events)).not.toContain(OVERSIZED_SENTINEL);
+    expect(promptText(model.doStreamCalls[0]?.prompt)).not.toContain(OVERSIZED_SENTINEL);
+    expect(promptText(model.doStreamCalls[0]?.prompt)).toContain("characters omitted");
+    expect(model.doStreamCalls).toHaveLength(1);
+  });
+
+  test("compaction still runs when the latest user paste is larger than the window", async () => {
+    const paste = oversizedPaste();
+    const model = new MockLanguageModelV4({
+      doStream: async () => streamResult(textOnlyChunks("ok")),
+      doGenerate: async () => summaryGenerate(),
+    });
+
+    const events = await collect(
+      runLoop({
+        model,
+        tools: {},
+        messages: [...fatHistory(12, 2_000), { role: "user", content: paste }],
+        permissionMode: "auto",
+        maxIterations: 1,
+        contextWindowSize: 8_192,
+        compactionThreshold: 0.5,
+        preserveRecentTokens: 6_000,
+      }),
+    );
+
+    expect(events.some((event) => event.type === "compacted")).toBe(true);
+    expect(events.filter((event) => event.type === "message-trimmed")).toHaveLength(1);
+    expect(events.at(-1)).toEqual({ type: "done", reason: "no-tool-call" });
+    expect(updatedUserText(events)).toContain("characters omitted");
+    expect(promptText(model.doStreamCalls[0]?.prompt)).not.toContain(OVERSIZED_SENTINEL);
+    expect(promptText(model.doGenerateCalls[0]?.prompt)).not.toContain(OVERSIZED_SENTINEL);
   });
 });

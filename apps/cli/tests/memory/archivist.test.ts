@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import type { ModelCatalog } from "@seri/model-catalog";
+import type { ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { buildVolatileTier } from "../../src/agents/systemPrompt";
 import { setConfigValue } from "../../src/config/config";
@@ -22,12 +25,12 @@ import {
   enqueueArchivist,
   maybeRunArchivist,
   observeArchivistEvent,
-  resetArchivistForRewind,
+  replaceArchivistTranscript,
   runArchivist,
   shouldRunArchivist,
 } from "../../src/memory/archivist";
 import { resolvePendingRef } from "../../src/memory/pending";
-import { applyWrite, loadMemory, type MemoryContext } from "../../src/memory/store";
+import { applyWrite, loadMemory, type MemoryContext, memoryFilePath } from "../../src/memory/store";
 import { makeMemoryWriteTool } from "../../src/memory/tool";
 import { DISPATCH_TOOL_NAME } from "../../src/provider/tools";
 import { runSubagent, type SubagentRuntime } from "../../src/subagents/dispatch";
@@ -49,6 +52,10 @@ afterEach(() => {
 
 function emptySession() {
   return { id: "s", cwd: "/", systemPrompt: "", permissionMode: "auto" as const, messages: [] };
+}
+
+function setMessages(s: ReturnType<typeof createArchivistState>, messages: ModelMessage[]): void {
+  observeArchivistEvent(s, { type: "messages-updated", messages });
 }
 
 describe("shouldRunArchivist", () => {
@@ -156,17 +163,28 @@ describe("createArchivistState", () => {
     expect(s.toolCallsSinceRun).toBe(0);
     expect(s.messages).toBe(session.messages);
   });
+
+  test("a stored cursor past the session length starts at 0", () => {
+    const session = {
+      ...emptySession(),
+      messages: [
+        { role: "user" as const, content: "a" },
+        { role: "user" as const, content: "b" },
+      ],
+    };
+    const s = createArchivistState(session, 5);
+    expect(s.messageCursor).toBe(0);
+  });
 });
 
-describe("resetArchivistForRewind", () => {
+describe("replaceArchivistTranscript", () => {
   test("resets the cursor even when post-rewind growth would defeat the generic bounds check alone", () => {
     const preRewindMessages = Array.from({ length: 5 }, (_, i) => ({
       role: "user" as const,
       content: `message ${i + 1}`,
     }));
-    const s = createArchivistState(emptySession());
-    s.messages = preRewindMessages;
-    s.messageCursor = 5;
+    const s = createArchivistState({ ...emptySession(), messages: preRewindMessages });
+    expect(s.messageCursor).toBe(5);
 
     const postRewindMessages = preRewindMessages.slice(0, 2);
 
@@ -181,11 +199,11 @@ describe("resetArchivistForRewind", () => {
     const genericGuardResult = staleCursor > grownWithoutReset.length ? 0 : staleCursor;
     expect(genericGuardResult).toBe(5);
 
-    resetArchivistForRewind(s, postRewindMessages);
+    replaceArchivistTranscript(s, postRewindMessages);
     expect(s.messageCursor).toBe(0);
     expect(s.messages).toBe(postRewindMessages);
 
-    s.messages = grownWithoutReset;
+    setMessages(s, grownWithoutReset);
     expect(s.messageCursor).toBe(0);
   });
 });
@@ -249,14 +267,14 @@ describe("observeArchivistEvent", () => {
   });
 
   test("a mid-turn compacted event resets the cursor, even when post-compaction growth would defeat the generic bounds check alone", () => {
-    const s = createArchivistState(emptySession());
-    s.messages = Array.from({ length: 5 }, (_, i) => ({
+    const preCompactMessages = Array.from({ length: 5 }, (_, i) => ({
       role: "user" as const,
       content: `message ${i + 1}`,
     }));
-    s.messageCursor = 5;
+    const s = createArchivistState({ ...emptySession(), messages: preCompactMessages });
+    expect(s.messageCursor).toBe(5);
 
-    const postCompactionMessages = s.messages.slice(0, 2);
+    const postCompactionMessages = preCompactMessages.slice(0, 2);
 
     const grownWithoutReset = [
       ...postCompactionMessages,
@@ -335,14 +353,18 @@ function stopStream(): LanguageModelV4StreamPart[] {
 }
 
 describe("maybeRunArchivist", () => {
-  test("resets an out-of-bounds messageCursor to 0", async () => {
+  test("an out-of-bounds stored cursor is already 0 before maybeRun", async () => {
     const ctx = makeCtx();
-    const s = createArchivistState(emptySession());
-    s.messages = [
-      { role: "user", content: "a" },
-      { role: "user", content: "b" },
-    ];
-    s.messageCursor = 5;
+    const s = createArchivistState(
+      {
+        ...emptySession(),
+        messages: [
+          { role: "user", content: "a" },
+          { role: "user", content: "b" },
+        ],
+      },
+      5,
+    );
     const report = await maybeRunArchivist({
       state: s,
       ctx,
@@ -359,12 +381,16 @@ describe("maybeRunArchivist", () => {
 
   test("leaves an in-bounds messageCursor untouched", async () => {
     const ctx = makeCtx();
-    const s = createArchivistState(emptySession());
-    s.messages = [
-      { role: "user", content: "a" },
-      { role: "user", content: "b" },
-    ];
-    s.messageCursor = 1;
+    const s = createArchivistState(
+      {
+        ...emptySession(),
+        messages: [
+          { role: "user", content: "a" },
+          { role: "user", content: "b" },
+        ],
+      },
+      1,
+    );
     await maybeRunArchivist({
       state: s,
       ctx,
@@ -434,7 +460,7 @@ describe("maybeRunArchivist", () => {
       ],
     });
     const s = createArchivistState(emptySession());
-    s.messages = [{ role: "user", content: "task" }];
+    setMessages(s, [{ role: "user", content: "task" }]);
     s.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
     const report = await maybeRunArchivist({
@@ -477,7 +503,7 @@ describe("maybeRunArchivist", () => {
       ],
     };
     const s = createArchivistState(emptySession());
-    s.messages = [{ role: "user", content: "task" }];
+    setMessages(s, [{ role: "user", content: "task" }]);
     s.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
     await maybeRunArchivist({
@@ -493,7 +519,62 @@ describe("maybeRunArchivist", () => {
     });
 
     expect(calls[0]?.opts.contextWindowSize).toBe(8_000);
+    expect(calls[0]?.opts.maxOutputTokens).toBe(1_024);
     expect(calls[0]?.opts.modelId).toBe("cheap-model");
+  });
+
+  test("near-compaction fires against usable input after subtracting maxOutputTokens", async () => {
+    const ctx = makeCtx();
+    const { fake, calls } = fakeChildLoop(() => ({
+      events: [
+        { type: "text-delta", text: "ok" },
+        { type: "done", reason: "no-tool-call" },
+      ],
+    }));
+    const s = createArchivistState(emptySession());
+    setMessages(s, [{ role: "user", content: "task" }]);
+    s.toolCallsSinceRun = 1;
+    s.lastInputTokens = 2_701;
+
+    const report = await maybeRunArchivist({
+      state: s,
+      ctx,
+      contextWindow: 10_000,
+      maxOutputTokens: 4_000,
+      model: new MockLanguageModelV4({ doStream: [] }),
+      route: { model: "test-model", provider: "groq" },
+      catalog: catalogFor(),
+      signal: new AbortController().signal,
+      onWarning: () => {},
+      runLoop: fake as unknown as typeof runLoop,
+    });
+
+    expect(report?.trigger).toBe("near-compaction");
+    expect(calls).toHaveLength(1);
+
+    const { fake: windowOnly, calls: windowOnlyCalls } = fakeChildLoop(() => ({
+      events: [
+        { type: "text-delta", text: "ok" },
+        { type: "done", reason: "no-tool-call" },
+      ],
+    }));
+    const s2 = createArchivistState(emptySession());
+    setMessages(s2, [{ role: "user", content: "task" }]);
+    s2.toolCallsSinceRun = 1;
+    s2.lastInputTokens = 2_701;
+    const skipped = await maybeRunArchivist({
+      state: s2,
+      ctx,
+      contextWindow: 10_000,
+      model: new MockLanguageModelV4({ doStream: [] }),
+      route: { model: "test-model", provider: "groq" },
+      catalog: catalogFor(),
+      signal: new AbortController().signal,
+      onWarning: () => {},
+      runLoop: windowOnly as unknown as typeof runLoop,
+    });
+    expect(skipped).toBeUndefined();
+    expect(windowOnlyCalls).toHaveLength(0);
   });
 
   test("an env archivist pin is the pair nested runLoop sees, and archivist is still not dispatchable", async () => {
@@ -559,7 +640,7 @@ describe("maybeRunArchivist", () => {
         ],
       }));
       const s = createArchivistState(emptySession());
-      s.messages = [{ role: "user", content: "task" }];
+      setMessages(s, [{ role: "user", content: "task" }]);
       s.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
       await maybeRunArchivist({
@@ -681,13 +762,17 @@ describe("runArchivist", () => {
         streamResult(stopStream()),
       ],
     });
-    const state = createArchivistState(emptySession());
-    state.messages = [
-      { role: "user", content: "message one, already reviewed" },
-      { role: "assistant", content: [{ type: "text", text: "message two, already reviewed" }] },
-      { role: "user", content: "message three, brand new" },
-    ];
-    state.messageCursor = 2;
+    const state = createArchivistState(
+      {
+        ...emptySession(),
+        messages: [
+          { role: "user", content: "message one, already reviewed" },
+          { role: "assistant", content: [{ type: "text", text: "message two, already reviewed" }] },
+          { role: "user", content: "message three, brand new" },
+        ],
+      },
+      2,
+    );
     state.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
     const controller = new AbortController();
@@ -724,6 +809,85 @@ describe("runArchivist", () => {
     expect(resolvePendingRef(ctx.configDir, only?.id ?? "")).toHaveLength(1);
   });
 
+  test("reviews post-rewind growth that would leave a stale cursor in bounds", async () => {
+    const ctx = makeCtx();
+    const preRewind = Array.from({ length: 5 }, (_, i) => ({
+      role: "user" as const,
+      content: `old ${i + 1}`,
+    }));
+    const state = createArchivistState({ ...emptySession(), messages: preRewind });
+    replaceArchivistTranscript(state, preRewind.slice(0, 2));
+    setMessages(state, [
+      ...preRewind.slice(0, 2),
+      { role: "user", content: "post-rewind fact worth keeping" },
+      { role: "user", content: "another post-rewind line" },
+      { role: "user", content: "third post-rewind line" },
+      { role: "user", content: "fourth post-rewind line" },
+    ]);
+    state.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
+    const { fake, calls } = fakeChildLoop(() => ({
+      events: [{ type: "done", reason: "no-tool-call" }],
+    }));
+    await runArchivist({
+      state,
+      trigger: "tool-count",
+      ctx,
+      model: new MockLanguageModelV4({ doStream: [] }),
+      route: { model: "test-model", provider: "groq" },
+      catalog: catalogFor(),
+      contextWindow: 100_000,
+      signal: new AbortController().signal,
+      onWarning: () => {},
+      runLoop: fake as unknown as typeof runLoop,
+    });
+    const goal = JSON.stringify(calls[0]?.opts.messages);
+    expect(goal).toContain("post-rewind fact worth keeping");
+    expect(state.messageCursor).toBe(6);
+  });
+
+  test("a finishing run does not mark a replaced transcript as already reviewed", async () => {
+    const ctx = makeCtx();
+    const preRewind = Array.from({ length: 5 }, (_, i) => ({
+      role: "user" as const,
+      content: `old ${i + 1}`,
+    }));
+    const state = createArchivistState({ ...emptySession(), messages: preRewind });
+    let release: () => void = () => {};
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started: () => void = () => {};
+    const startedHold = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const { fake } = fakeChildLoop(() => ({
+      events: [{ type: "done", reason: "no-tool-call" }],
+      before: async () => {
+        started();
+        await hold;
+      },
+    }));
+    const run = runArchivist({
+      state,
+      trigger: "tool-count",
+      ctx,
+      model: new MockLanguageModelV4({ doStream: [] }),
+      route: { model: "test-model", provider: "groq" },
+      catalog: catalogFor(),
+      contextWindow: 100_000,
+      signal: new AbortController().signal,
+      onWarning: () => {},
+      runLoop: fake as unknown as typeof runLoop,
+    });
+    await startedHold;
+    const kept = preRewind.slice(0, 2);
+    replaceArchivistTranscript(state, kept);
+    expect(state.messageCursor).toBe(0);
+    release();
+    await run;
+    expect(state.messageCursor).toBe(0);
+  });
+
   test("threads its own contextWindow into the child runLoop's opts.contextWindowSize", async () => {
     const ctx = makeCtx();
     const { fake, calls } = fakeChildLoop(() => ({
@@ -733,7 +897,7 @@ describe("runArchivist", () => {
       ],
     }));
     const state = createArchivistState(emptySession());
-    state.messages = [{ role: "user", content: "task" }];
+    setMessages(state, [{ role: "user", content: "task" }]);
     state.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
     await runArchivist({
@@ -744,12 +908,14 @@ describe("runArchivist", () => {
       route: { model: "test-model", provider: "groq" },
       catalog: catalogFor(),
       contextWindow: 42_000,
+      maxOutputTokens: 7_777,
       signal: new AbortController().signal,
       onWarning: () => {},
       runLoop: fake as unknown as typeof runLoop,
     });
 
     expect(calls[0]?.opts.contextWindowSize).toBe(42_000);
+    expect(calls[0]?.opts.maxOutputTokens).toBe(7_777);
   });
 
   test("threads its own reasoningEffort into the child runLoop's opts.reasoningEffort", async () => {
@@ -761,7 +927,7 @@ describe("runArchivist", () => {
       ],
     }));
     const state = createArchivistState(emptySession());
-    state.messages = [{ role: "user", content: "task" }];
+    setMessages(state, [{ role: "user", content: "task" }]);
     state.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
     await runArchivist({
@@ -790,7 +956,7 @@ describe("runArchivist", () => {
       ],
     }));
     const state = createArchivistState(emptySession());
-    state.messages = [{ role: "user", content: "task" }];
+    setMessages(state, [{ role: "user", content: "task" }]);
     state.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
     await runArchivist({
@@ -825,7 +991,7 @@ describe("runArchivist", () => {
 
     const model = new MockLanguageModelV4({ doStream: [streamResult(stopStream())] });
     const state = createArchivistState(emptySession());
-    state.messages = [{ role: "user", content: "task" }];
+    setMessages(state, [{ role: "user", content: "task" }]);
     state.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
 
     await runArchivist({
@@ -870,6 +1036,64 @@ describe("runArchivist", () => {
     expect(warnings.length).toBe(1);
     expect(warnings[0]).toContain("archivist run failed");
     expect(state.toolCallsSinceRun).toBe(0);
+  });
+
+  test("a yielded terminal error warns, leaves the cursor, and stores no report", async () => {
+    const ctx = makeCtx();
+    const state = createArchivistState(emptySession());
+    setMessages(state, [{ role: "user", content: "task" }]);
+    state.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
+    const cursor = state.messageCursor;
+    const warnings: string[] = [];
+
+    async function* partialThenError(): AsyncGenerator<LoopEvent> {
+      yield { type: "text-delta", text: "half a note" };
+      yield { type: "error", error: "HTTP 429 rate limited" };
+    }
+
+    const report = await runArchivist({
+      state,
+      trigger: "tool-count",
+      ctx,
+      model: new MockLanguageModelV4({ doStream: [] }),
+      route: { model: "test-model", provider: "groq" },
+      catalog: catalogFor(),
+      contextWindow: 100_000,
+      signal: new AbortController().signal,
+      onWarning: (message) => warnings.push(message),
+      runLoop: partialThenError as unknown as typeof runLoop,
+    });
+
+    expect(report).toBeUndefined();
+    expect(warnings[0]).toContain("archivist run failed");
+    expect(warnings[0]).toContain("HTTP 429 rate limited");
+    expect(state.messageCursor).toBe(cursor);
+    expect(state.toolCallsSinceRun).toBe(0);
+  });
+
+  test("a thrown run still warns and leaves the cursor", async () => {
+    const ctx = makeCtx();
+    const thrownState = createArchivistState(emptySession());
+    thrownState.toolCallsSinceRun = ARCHIVIST_TOOL_CALL_INTERVAL;
+    const cursor = thrownState.messageCursor;
+    const warnings: string[] = [];
+    const brokenCatalog = { fetchedAt: "", entries: null } as unknown as ModelCatalog;
+
+    const thrown = await runArchivist({
+      state: thrownState,
+      trigger: "tool-count",
+      ctx,
+      model: new MockLanguageModelV4({ doStream: [] }),
+      route: { model: "test-model", provider: "groq" },
+      catalog: brokenCatalog,
+      contextWindow: 100_000,
+      signal: new AbortController().signal,
+      onWarning: (message) => warnings.push(message),
+    });
+
+    expect(thrown).toBeUndefined();
+    expect(warnings[0]).toContain("archivist run failed");
+    expect(thrownState.messageCursor).toBe(cursor);
   });
 
   test("an already-aborted signal returns undefined silently (no onWarning call) and leaves the counter untouched", async () => {
@@ -1014,5 +1238,171 @@ describe("session-1 correction changes session-2 behavior without being repeated
 
     const afterTier = buildVolatileTier("m", "groq", undefined, loadMemory(ctx));
     expect(afterTier).toContain("tests are run with bun test from the repo root, never npm test");
+  });
+});
+
+describe("another writer commits to memory during an archivist pass", () => {
+  const STORE = pathToFileURL(join(import.meta.dir, "../../src/memory/store.ts")).href;
+
+  function archivistWriting(ctx: MemoryContext, input: Record<string, unknown>) {
+    const model = new MockLanguageModelV4({
+      doStream: [
+        streamResult(toolCallStream("call-1", "memory_write", input)),
+        streamResult(stopStream()),
+      ],
+    });
+    const state = createArchivistState(emptySession());
+    setMessages(state, [{ role: "user", content: "task" }]);
+    return {
+      model,
+      args: {
+        state,
+        trigger: "tool-count" as const,
+        ctx,
+        model,
+        route: { model: "test-model", provider: "groq" as const },
+        catalog: catalogFor(),
+        contextWindow: 100_000,
+        signal: new AbortController().signal,
+        onWarning: () => {},
+      },
+    };
+  }
+
+  async function settle(child: Bun.Subprocess<"ignore", "pipe" | "ignore", "pipe">) {
+    const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    return { exitCode, stderr };
+  }
+
+  test.skipIf(process.platform === "win32")(
+    "an add another process is committing when the archivist writes is kept alongside the archivist's add",
+    async () => {
+      const ctx = makeCtx();
+      setConfigValue("SERI_MEMORY_APPROVAL", "false", ctx.configDir);
+      applyWrite(
+        {
+          scope: "memory-global",
+          action: "add",
+          content: "build uses npm",
+          reason: "r",
+          durable: true,
+        },
+        ctx,
+        "2026-10-01",
+      );
+      const path = memoryFilePath("memory-global", ctx);
+      const base = readFileSync(path, "utf8");
+      const live = {
+        scope: "memory-global",
+        action: "add",
+        content: "prefers tabs",
+        reason: "live turn",
+        durable: true,
+      };
+      const { args } = archivistWriting(ctx, {
+        scope: "memory-global",
+        action: "add",
+        content: "tests run with bun test",
+        reason: "seen in transcript",
+        durable: true,
+      });
+
+      const children: Bun.Subprocess<"ignore", "pipe" | "ignore", "pipe">[] = [];
+      await runArchivist({
+        ...args,
+        onBeforeTool: async () => {
+          expect(spawnSync("mkfifo", [`${path}.fifo`]).status).toBe(0);
+          renameSync(`${path}.fifo`, path);
+          const writer = Bun.spawn(
+            [
+              process.execPath,
+              "-e",
+              `const { applyWrite } = await import(${JSON.stringify(STORE)});` +
+                `applyWrite(${JSON.stringify(live)}, ${JSON.stringify(ctx)}, "2026-10-11");`,
+            ],
+            { stdout: "ignore", stderr: "pipe" },
+          );
+          const feeder = Bun.spawn(
+            [
+              process.execPath,
+              "-e",
+              `const fs = await import("node:fs");` +
+                `const fd = fs.openSync(${JSON.stringify(path)}, "w");` +
+                `console.log("open");` +
+                `await Bun.sleep(300);` +
+                `fs.writeSync(fd, ${JSON.stringify(base)});` +
+                `fs.closeSync(fd);`,
+            ],
+            { stdout: "pipe", stderr: "pipe" },
+          );
+          children.push(writer, feeder);
+          const opened = await feeder.stdout.getReader().read();
+          expect(new TextDecoder().decode(opened.value)).toBe("open\n");
+          writeFileSync(`${path}.base`, base);
+          renameSync(`${path}.base`, path);
+          return {};
+        },
+      });
+
+      expect(await Promise.all(children.map(settle))).toEqual([
+        { exitCode: 0, stderr: "" },
+        { exitCode: 0, stderr: "" },
+      ]);
+      expect(readFileSync(path, "utf8").split("\n")).toEqual([
+        "- [2026-10-01] build uses npm",
+        "- [2026-10-11] prefers tabs",
+        `- [${new Date().toISOString().slice(0, 10)}] tests run with bun test`,
+      ]);
+    },
+    15000,
+  );
+
+  test("a remove aimed at a line another writer rewrote mid-pass is a conflict, and the rewritten line stays", async () => {
+    const ctx = makeCtx();
+    setConfigValue("SERI_MEMORY_APPROVAL", "false", ctx.configDir);
+    applyWrite(
+      {
+        scope: "memory-global",
+        action: "add",
+        content: "build uses npm",
+        reason: "r",
+        durable: true,
+      },
+      ctx,
+      "2026-10-01",
+    );
+    const { model, args } = archivistWriting(ctx, {
+      scope: "memory-global",
+      action: "remove",
+      target: "build uses npm",
+      reason: "npm was dropped",
+      durable: true,
+    });
+
+    await runArchivist({
+      ...args,
+      onBeforeTool: async () => {
+        applyWrite(
+          {
+            scope: "memory-global",
+            action: "replace",
+            target: "build uses npm",
+            content: "build uses npm 10 with --workspaces",
+            reason: "live turn",
+            durable: true,
+          },
+          ctx,
+          "2026-10-11",
+        );
+        return {};
+      },
+    });
+
+    expect(readFileSync(memoryFilePath("memory-global", ctx), "utf8")).toBe(
+      "- [2026-10-11] build uses npm 10 with --workspaces",
+    );
+    expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain(
+      'memory_write conflict: \\"- [2026-10-01] build uses npm\\"',
+    );
   });
 });

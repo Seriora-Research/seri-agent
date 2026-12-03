@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isBashAvailable, runBash } from "../../src/tools/bash";
-import { readFile } from "../../src/tools/readFile";
+import { readFile, WINDOW_BYTES } from "../../src/tools/readFile";
 import { writeFile } from "../../src/tools/writeFile";
 
 const originalPlatform = process.platform;
@@ -76,10 +76,10 @@ describe("writeFile", () => {
     }
   });
 
-  test("a write following a read on the same path reuses the read's cached EOL instead of re-reading the file", () => {
+  test("a write following a read on the same path reuses the read's cached EOL instead of re-reading the file", async () => {
     const filePath = join(tmpRoot, "crlf-cache.txt");
     writeFileSync(filePath, "old\r\ncontent\r\n");
-    readFile(filePath);
+    await readFile(filePath);
 
     writeFileSync(filePath, "old\ncontent\n");
 
@@ -87,10 +87,22 @@ describe("writeFile", () => {
     expect(readFileSync(filePath, "utf8")).toBe("new\r\ncontent\r\n");
   });
 
-  test("a write following a capped read still reuses the raw file's cached EOL", () => {
+  test("a write following a capped read still reuses the raw file's cached EOL", async () => {
     const filePath = join(tmpRoot, "big-crlf.txt");
     writeFileSync(filePath, `old\r\n${"x".repeat(40_000)}\r\n`);
-    readFile(filePath);
+    await readFile(filePath);
+
+    writeFileSync(filePath, "old\ncontent\n");
+
+    writeFile(filePath, "new\ncontent\n");
+    expect(readFileSync(filePath, "utf8")).toBe("new\r\ncontent\r\n");
+  });
+
+  test("a write following a windowed read still reuses CRLF that lived only in the skipped middle", async () => {
+    const filePath = join(tmpRoot, "middle-crlf.txt");
+    const pad = "x".repeat(WINDOW_BYTES + 100);
+    writeFileSync(filePath, `${pad}\r\n${pad}`);
+    await readFile(filePath);
 
     writeFileSync(filePath, "old\ncontent\n");
 
@@ -103,7 +115,7 @@ describe("writeFile", () => {
     async () => {
       const filePath = join(tmpRoot, "crlf-then-shell.txt");
       writeFileSync(filePath, "old\r\ncontent\r\n");
-      readFile(filePath);
+      await readFile(filePath);
 
       await runBash("echo hi");
       writeFileSync(filePath, "old\ncontent\n");

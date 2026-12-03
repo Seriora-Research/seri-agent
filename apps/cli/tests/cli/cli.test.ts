@@ -41,7 +41,11 @@ import {
   loadSession,
   type SessionState,
   saveSession,
+  searchSessions,
 } from "../../src/session/session";
+import { COMPACT_HISTORY_PREFIX } from "../../src/loop/compaction";
+import { createConversation, windowOf } from "../../src/loop/conversation";
+import { stopReasonOf } from "../../src/loop/timeLimit";
 import { deliverSignal, onSignalCancel } from "../../src/signals";
 import {
   createTrajectoryWriter,
@@ -407,43 +411,48 @@ describe("run (task invocation)", () => {
     expect(errors.some((line) => line.includes("key configured"))).toBe(false);
   });
 
-  test("`--continue` with no task resumes the most recent session without appending a message", async () => {
-    process.env.GROQ_API_KEY = "fake-test-key";
-    const older: SessionState = {
-      id: "older",
-      cwd: ".",
-      systemPrompt: "",
-      permissionMode: "read-only",
-      messages: [{ role: "user", content: "old task" }],
-    };
-    const newer: SessionState = {
-      id: "newer",
-      cwd: ".",
-      systemPrompt: "",
-      permissionMode: "read-only",
-      messages: [{ role: "user", content: "new task" }],
-    };
-    saveSession(older, sessionsDir);
-    saveSession(newer, sessionsDir);
+  test(
+    "`--continue` with no task resumes the most recent session without appending a message",
+    async () => {
+      process.env.GROQ_API_KEY = "fake-test-key";
+      const older: SessionState = {
+        id: "older",
+        cwd: ".",
+        systemPrompt: "",
+        permissionMode: "read-only",
+        messages: [{ role: "user", content: "old task" }],
+      };
+      const newer: SessionState = {
+        id: "newer",
+        cwd: ".",
+        systemPrompt: "",
+        permissionMode: "read-only",
+        messages: [{ role: "user", content: "new task" }],
+      };
+      saveSession(older, sessionsDir);
+      saveSession(newer, sessionsDir);
 
-    const { fake, capture } = fakeRunLoop();
+      const { fake, capture } = fakeRunLoop();
 
-    await captureLogs(() =>
-      run(["--continue"], {
-        runLoop: fake,
-        loadAgentsFile: () => "",
-        loadExtensions: () => ({
-          skills: new Map(),
-          rules: new Map(),
-          hooks: { registry: new Map() },
+      await captureLogs(() =>
+        run(["--continue"], {
+          isTTY: false,
+          runLoop: fake,
+          loadAgentsFile: () => "",
+          loadExtensions: () => ({
+            skills: new Map(),
+            rules: new Map(),
+            hooks: { registry: new Map() },
+          }),
+          sessionsDir,
         }),
-        sessionsDir,
-      }),
-    );
+      );
 
-    expect(capture()?.messages).toEqual([{ role: "user", content: "new task" }]);
-    expect(listSessionIds(sessionsDir)).toHaveLength(2);
-  });
+      expect(capture()?.messages).toEqual([{ role: "user", content: "new task" }]);
+      expect(listSessionIds(sessionsDir)).toHaveLength(2);
+    },
+    { timeout: 15_000 },
+  );
 
   test("non-interactive --continue does not start a turn when the resumed session already has an assistant reply", async () => {
     process.env.GROQ_API_KEY = "fake-test-key";
@@ -930,53 +939,62 @@ describe("run (task invocation)", () => {
     expect(code).toBe(0);
   });
 
-  test("a denial followed by a tool that executes still exits 0", async () => {
-    process.env.GROQ_API_KEY = "fake-test-key";
-    const { fake } = fakeRunLoop([
-      { type: "permission-denied", name: "write_file", reason: "declined" },
-      { type: "tool-call", name: "bash", args: { command: "echo hi" } },
-      { type: "done", reason: "no-tool-call" },
-    ]);
+  // Windows finishCliRun is multi-second on a loaded runner; bun's default 5000ms is too tight.
+  test(
+    "a denial followed by a tool that executes still exits 0",
+    async () => {
+      process.env.GROQ_API_KEY = "fake-test-key";
+      const { fake } = fakeRunLoop([
+        { type: "permission-denied", name: "write_file", reason: "declined" },
+        { type: "tool-call", name: "bash", args: { command: "echo hi" } },
+        { type: "done", reason: "no-tool-call" },
+      ]);
 
-    const { code } = await captureLogs(() =>
-      run(["do", "a", "task"], {
-        runLoop: fake,
-        loadAgentsFile: () => "",
-        loadExtensions: () => ({
-          skills: new Map(),
-          rules: new Map(),
-          hooks: { registry: new Map() },
+      const { code } = await captureLogs(() =>
+        run(["do", "a", "task"], {
+          runLoop: fake,
+          loadAgentsFile: () => "",
+          loadExtensions: () => ({
+            skills: new Map(),
+            rules: new Map(),
+            hooks: { registry: new Map() },
+          }),
+          sessionsDir,
         }),
-        sessionsDir,
-      }),
-    );
+      );
 
-    expect(code).toBe(0);
-  });
+      expect(code).toBe(0);
+    },
+    { timeout: 15_000 },
+  );
 
-  test("repeated-denials still exits 1 regardless of hadDenial/ranTool", async () => {
-    process.env.GROQ_API_KEY = "fake-test-key";
-    const { fake } = fakeRunLoop([
-      { type: "tool-call", name: "write_file", args: { path: "a.txt" } },
-      { type: "permission-denied", name: "write_file", reason: "declined" },
-      { type: "done", reason: "repeated-denials" },
-    ]);
+  test(
+    "repeated-denials still exits 1 regardless of hadDenial/ranTool",
+    async () => {
+      process.env.GROQ_API_KEY = "fake-test-key";
+      const { fake } = fakeRunLoop([
+        { type: "tool-call", name: "write_file", args: { path: "a.txt" } },
+        { type: "permission-denied", name: "write_file", reason: "declined" },
+        { type: "done", reason: "repeated-denials" },
+      ]);
 
-    const { code } = await captureLogs(() =>
-      run(["do", "a", "task"], {
-        runLoop: fake,
-        loadAgentsFile: () => "",
-        loadExtensions: () => ({
-          skills: new Map(),
-          rules: new Map(),
-          hooks: { registry: new Map() },
+      const { code } = await captureLogs(() =>
+        run(["do", "a", "task"], {
+          runLoop: fake,
+          loadAgentsFile: () => "",
+          loadExtensions: () => ({
+            skills: new Map(),
+            rules: new Map(),
+            hooks: { registry: new Map() },
+          }),
+          sessionsDir,
         }),
-        sessionsDir,
-      }),
-    );
+      );
 
-    expect(code).toBe(1);
-  });
+      expect(code).toBe(1);
+    },
+    { timeout: 15_000 },
+  );
 
   test("a read-only block does not count as a denial for the exit code", async () => {
     process.env.GROQ_API_KEY = "fake-test-key";
@@ -1092,97 +1110,107 @@ describe("run (task invocation)", () => {
     }
   });
 
-  test("a resumed session is run with the rebuilt prompt, not the one frozen into its file", async () => {
-    process.env.GROQ_API_KEY = "fake-test-key";
-    const sessionCwd = mkdtempSync(join(tmpdir(), "seri-cli-test-cwd-"));
-    extraTmpDirs.push(sessionCwd);
-    const stale: SessionState = {
-      id: "stale-prompt",
-      cwd: sessionCwd,
-      systemPrompt: "You are seri, a coding agent.",
-      permissionMode: "read-only",
-      model: "model-on-session",
-      messages: [],
-    };
-    saveSession(stale, sessionsDir);
+  // Windows CI measured ~9s for this in-process run() vs bun's 5s default.
+  test(
+    "a resumed session is run with the rebuilt prompt, not the one frozen into its file",
+    async () => {
+      process.env.GROQ_API_KEY = "fake-test-key";
+      const sessionCwd = mkdtempSync(join(tmpdir(), "seri-cli-test-cwd-"));
+      extraTmpDirs.push(sessionCwd);
+      const stale: SessionState = {
+        id: "stale-prompt",
+        cwd: sessionCwd,
+        systemPrompt: "You are seri, a coding agent.",
+        permissionMode: "read-only",
+        model: "model-on-session",
+        messages: [],
+      };
+      saveSession(stale, sessionsDir);
 
-    const askedFor: string[] = [];
-    const { fake, capture } = fakeRunLoop();
-    const { code } = await captureLogs(() =>
-      run(["--resume", "stale-prompt", "another", "task"], {
-        runLoop: fake,
-        loadAgentsFile: (dir: string) => {
-          askedFor.push(dir);
-          return "";
-        },
-        sessionsDir,
-      }),
-    );
-
-    expect(code).toBe(0);
-    expect(
-      capture()?.system?.startsWith(
-        buildSystemPrompt({ agentsContent: "", skills: [], rules: [] }),
-      ),
-    ).toBe(true);
-    expect(capture()?.system).toContain("model-on-session");
-    expect(askedFor).toEqual([sessionCwd]);
-  });
-
-  test("a brand-new session starts on the persisted model/provider, or the built-in default when none was picked", async () => {
-    process.env.GROQ_API_KEY = "fake-test-key";
-    const askedOpenRouter: string[] = [];
-    const { code: firstCode } = await captureLogs(() =>
-      run(["a", "task"], {
-        runLoop: fakeRunLoop(answeredTurn).fake,
-        loadAgentsFile: () => "",
-        loadExtensions: () => ({
-          skills: new Map(),
-          rules: new Map(),
-          hooks: { registry: new Map() },
+      const askedFor: string[] = [];
+      const { fake, capture } = fakeRunLoop();
+      const { code } = await captureLogs(() =>
+        run(["--resume", "stale-prompt", "another", "task"], {
+          runLoop: fake,
+          loadAgentsFile: (dir: string) => {
+            askedFor.push(dir);
+            return "";
+          },
+          sessionsDir,
         }),
-        sessionsDir,
-        getOpenRouterModel: (id: string) => {
-          askedOpenRouter.push(id);
-          return getGroqModel("openai/gpt-oss-120b");
-        },
-      }),
-    );
-    expect(firstCode).toBe(0);
-    expect(askedOpenRouter).toEqual([]);
-    const firstId = listSessionIds(sessionsDir)[0]!;
-    const firstSession = loadSession(firstId, sessionsDir);
-    expect(firstSession.model).toBe("openai/gpt-oss-120b");
-    expect(firstSession.provider).toBeUndefined();
-    expect(existsSync(join(tmpConfigRoot, ".seri", "config.json"))).toBe(false);
+      );
 
-    setConfigValue("SERI_MODEL", "picked-model");
-    setConfigValue("SERI_PROVIDER", "openrouter");
+      expect(code).toBe(0);
+      expect(
+        capture()?.system?.startsWith(
+          buildSystemPrompt({ agentsContent: "", skills: [], rules: [] }),
+        ),
+      ).toBe(true);
+      expect(capture()?.system).toContain("model-on-session");
+      expect(askedFor).toEqual([sessionCwd]);
+    },
+    { timeout: 15_000 },
+  );
 
-    const { code: secondCode } = await captureLogs(() =>
-      run(["another", "task"], {
-        runLoop: fakeRunLoop(answeredTurn).fake,
-        loadAgentsFile: () => "",
-        loadExtensions: () => ({
-          skills: new Map(),
-          rules: new Map(),
-          hooks: { registry: new Map() },
+  // Two in-process run() calls; Windows CI exceeded bun's 5s default at ~5.3s.
+  test(
+    "a brand-new session starts on the persisted model/provider, or the built-in default when none was picked",
+    async () => {
+      process.env.GROQ_API_KEY = "fake-test-key";
+      const askedOpenRouter: string[] = [];
+      const { code: firstCode } = await captureLogs(() =>
+        run(["a", "task"], {
+          runLoop: fakeRunLoop(answeredTurn).fake,
+          loadAgentsFile: () => "",
+          loadExtensions: () => ({
+            skills: new Map(),
+            rules: new Map(),
+            hooks: { registry: new Map() },
+          }),
+          sessionsDir,
+          getOpenRouterModel: (id: string) => {
+            askedOpenRouter.push(id);
+            return getGroqModel("openai/gpt-oss-120b");
+          },
         }),
-        sessionsDir,
-        getOpenRouterModel: (id: string) => {
-          askedOpenRouter.push(id);
-          return getGroqModel("openai/gpt-oss-120b");
-        },
-      }),
-    );
-    expect(secondCode).toBe(0);
-    expect(askedOpenRouter).toEqual(["picked-model"]);
-    const secondId = listSessionIds(sessionsDir).find((id) => id !== firstId);
-    if (secondId === undefined) throw new Error("second session not found");
-    const secondSession = loadSession(secondId, sessionsDir);
-    expect(secondSession.model).toBe("picked-model");
-    expect(secondSession.provider).toBe("openrouter");
-  });
+      );
+      expect(firstCode).toBe(0);
+      expect(askedOpenRouter).toEqual([]);
+      const firstId = listSessionIds(sessionsDir)[0]!;
+      const firstSession = loadSession(firstId, sessionsDir);
+      expect(firstSession.model).toBe("openai/gpt-oss-120b");
+      expect(firstSession.provider).toBeUndefined();
+      expect(existsSync(join(tmpConfigRoot, ".seri", "config.json"))).toBe(false);
+
+      setConfigValue("SERI_MODEL", "picked-model");
+      setConfigValue("SERI_PROVIDER", "openrouter");
+
+      const { code: secondCode } = await captureLogs(() =>
+        run(["another", "task"], {
+          runLoop: fakeRunLoop(answeredTurn).fake,
+          loadAgentsFile: () => "",
+          loadExtensions: () => ({
+            skills: new Map(),
+            rules: new Map(),
+            hooks: { registry: new Map() },
+          }),
+          sessionsDir,
+          getOpenRouterModel: (id: string) => {
+            askedOpenRouter.push(id);
+            return getGroqModel("openai/gpt-oss-120b");
+          },
+        }),
+      );
+      expect(secondCode).toBe(0);
+      expect(askedOpenRouter).toEqual(["picked-model"]);
+      const secondId = listSessionIds(sessionsDir).find((id) => id !== firstId);
+      if (secondId === undefined) throw new Error("second session not found");
+      const secondSession = loadSession(secondId, sessionsDir);
+      expect(secondSession.model).toBe("picked-model");
+      expect(secondSession.provider).toBe("openrouter");
+    },
+    { timeout: 15_000 },
+  );
 
   test("a native provider (anthropic) dispatches through its own injected CliDeps fn", async () => {
     process.env.GROQ_API_KEY = "fake-test-key";
@@ -2677,6 +2705,37 @@ describe("run (task invocation)", () => {
     expect(done.reason).toBe("aborted");
   });
 
+  test("a --max-duration run that keeps working stops at its limit, records timed-out, and exits 1", async () => {
+    process.env.GROQ_API_KEY = "fake-test-key";
+    async function* keepsWorking(opts: RunLoopOpts): AsyncGenerator<LoopEvent> {
+      await new Promise<void>((resolve) => {
+        opts.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      yield { type: "done", reason: stopReasonOf(opts.signal) };
+    }
+
+    const { code, logs } = await captureLogs(() =>
+      run(["--max-duration", "1", "do", "a", "task"], {
+        runLoop: keepsWorking,
+        loadAgentsFile: () => "",
+        loadExtensions: () => ({
+          skills: new Map(),
+          rules: new Map(),
+          hooks: { registry: new Map() },
+        }),
+        sessionsDir,
+      }),
+    );
+
+    expect(code).toBe(1);
+    expect(logs).toContain("\n(done: timed-out)");
+    expect(logs).toContain("The run reached its --max-duration limit, so it stopped.");
+    const done = trajectoryLines(latestSessionId()).find(
+      (line) => (line as { kind?: string }).kind === "done",
+    ) as { reason: string };
+    expect(done.reason).toBe("timed-out");
+  }, 10_000);
+
   test("child token spend is recorded as usage source child", async () => {
     process.env.GROQ_API_KEY = "fake-test-key";
     const childCost: CostReport = {
@@ -4097,6 +4156,81 @@ describe("run (/clear)", () => {
     expect(logs.join("\n")).toContain("old-session");
   });
 
+  test("`/clear` of a compacted session does not copy tool-call ids or the recap onto the new session", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "seri-cli-test-clear-compact-cwd-"));
+    const recap: ModelMessage = {
+      role: "user",
+      content:
+        `${COMPACT_HISTORY_PREFIX} 3 earlier messages condensed]\n` +
+        "Goal: invoked the run skill earlier in this session\nProgress: p\nBlockers: b\nNext steps: n",
+    };
+    const existing: SessionState<ModelMessage> = {
+      id: "old-compacted",
+      cwd,
+      systemPrompt: "stale",
+      permissionMode: "auto",
+      model: "llama-3.3-70b-versatile",
+      provider: "groq",
+      messages: [
+        { role: "user", content: "one" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "toolu_SHARED",
+              toolName: "skill",
+              input: { name: "run" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "toolu_SHARED",
+              toolName: "skill",
+              output: { type: "text", value: "ok" },
+            },
+          ],
+        },
+        { role: "assistant", content: "done" },
+      ],
+      compact: { status: "compacted", windowStart: 3, recap },
+    };
+    saveSession(existing, sessionsDir);
+
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await invokeSlash(
+        "/clear",
+        [],
+        { sessionsDir, checkpointsDir: sessionsDir, configDir: getConfigDir() },
+        loadSession("old-compacted", sessionsDir),
+      );
+    } finally {
+      console.log = originalLog;
+      rmSync(cwd, { recursive: true, force: true });
+    }
+
+    const old = loadSession<ModelMessage>("old-compacted", sessionsDir);
+    expect(JSON.stringify(old)).toContain("toolu_SHARED");
+
+    const ids = listSessionIds(sessionsDir);
+    expect(ids).toHaveLength(2);
+    const newId = ids.find((id) => id !== "old-compacted");
+    if (newId === undefined) throw new Error("no new session appeared");
+
+    const loaded = loadSession<ModelMessage>(newId, sessionsDir);
+    expect(loaded.messages).toEqual([]);
+    expect(loaded.compact).toBeUndefined();
+    expect(JSON.stringify(loaded)).not.toContain("toolu_SHARED");
+    expect(JSON.stringify(loaded)).not.toContain("invoked the run skill");
+    expect(windowOf(createConversation(loaded.messages, loaded.compact))).toEqual([]);
+  });
+
   test("argv `/clear` is a task and does not mint via the slash handler", async () => {
     process.env.GROQ_API_KEY = "fake-test-key";
     const existing: SessionState = {
@@ -4246,9 +4380,19 @@ describe.skipIf(!isGitAvailable())("run (/undo and /rewind)", () => {
       onWarning: () => {},
       cwd: workTree,
     });
-    snapshot({ tool: "write_file", toolCallId: "c1", args: { path: "a.txt" }, rewindTo: 1 });
+    snapshot.onBeforeMutation({
+      tool: "write_file",
+      toolCallId: "c1",
+      args: { path: "a.txt" },
+      rewindTo: 1,
+    });
     writeFileSync(join(workTree, "a.txt"), "after\n");
-    snapshot({ tool: "write_file", toolCallId: "c2", args: { path: "a.txt" }, rewindTo: 3 });
+    snapshot.onBeforeMutation({
+      tool: "write_file",
+      toolCallId: "c2",
+      args: { path: "a.txt" },
+      rewindTo: 3,
+    });
     writeFileSync(join(workTree, "a.txt"), "final\n");
 
     saveSession(
@@ -4353,7 +4497,12 @@ describe.skipIf(!isGitAvailable())("run (/undo and /rewind)", () => {
       sessionId: SESSION_ID,
       onWarning: () => {},
       cwd: workTree,
-    })({ tool: "write_file", toolCallId: "c1", args: { path: "old.ts" }, rewindTo: 1 });
+    }).onBeforeMutation({
+      tool: "write_file",
+      toolCallId: "c1",
+      args: { path: "old.ts" },
+      rewindTo: 1,
+    });
     recordWrite(storeDir, join(workTree, "old.ts"), "old\n");
     rmSync(join(workTree, "old.ts"));
     writeFileSync(join(workTree, "new.ts"), "new\n");
@@ -4395,7 +4544,7 @@ describe.skipIf(!isGitAvailable())("run (/undo and /rewind)", () => {
       onWarning: () => {},
     });
     const record = (rewindTo: number) =>
-      snapshot({
+      snapshot.onBeforeMutation({
         tool: "write_file",
         toolCallId: `c${rewindTo}`,
         args: { path: join(workTree, "a.txt") },
@@ -4453,9 +4602,19 @@ describe.skipIf(!isGitAvailable())("run (/undo and /rewind)", () => {
         onWarning: () => {},
         cwd: workTree2,
       });
-      snapshot({ tool: "write_file", toolCallId: "c1", args: { path: "a.txt" }, rewindTo: 1 });
+      snapshot.onBeforeMutation({
+        tool: "write_file",
+        toolCallId: "c1",
+        args: { path: "a.txt" },
+        rewindTo: 1,
+      });
       writeFileSync(join(workTree2, "a.txt"), "after\n");
-      snapshot({ tool: "write_file", toolCallId: "c2", args: { path: "a.txt" }, rewindTo: 3 });
+      snapshot.onBeforeMutation({
+        tool: "write_file",
+        toolCallId: "c2",
+        args: { path: "a.txt" },
+        rewindTo: 3,
+      });
       writeFileSync(join(workTree2, "a.txt"), "final\n");
       saveSession(
         { id: SESSION_ID, cwd: workTree2, systemPrompt: "", permissionMode: "auto", messages },
@@ -4483,7 +4642,12 @@ describe.skipIf(!isGitAvailable())("run (/undo and /rewind)", () => {
       sessionId: SESSION_ID,
       onWarning: () => {},
       cwd: workTree,
-    })({ tool: "write_file", toolCallId: "c1", args: { path: "a.txt" }, rewindTo: 9 });
+    }).onBeforeMutation({
+      tool: "write_file",
+      toolCallId: "c1",
+      args: { path: "a.txt" },
+      rewindTo: 9,
+    });
     saveSession(
       {
         id: SESSION_ID,
@@ -4714,8 +4878,18 @@ describe("run (/compact)", () => {
     expect(logs).toContain("\n(tokens: 20 in, 10 out)");
 
     const saved = loadSession<ModelMessage>(SESSION_ID, sessionsDir);
-    expect(saved.messages).toHaveLength(21);
-    expect(saved.messages.slice(1)).toEqual(session.messages.slice(10));
+    expect(saved.messages).toHaveLength(30);
+    expect(saved.messages).toEqual(session.messages);
+    expect(saved.compact?.status).toBe("compacted");
+    if (saved.compact?.status !== "compacted") throw new Error("expected compacted cursor");
+    expect(saved.compact.windowStart).toBe(10);
+    expect(
+      saved.messages.some((message) => JSON.stringify(message).includes(COMPACT_HISTORY_PREFIX)),
+    ).toBe(false);
+    const window = windowOf(createConversation(saved.messages, saved.compact));
+    expect(window).toHaveLength(21);
+    expect(window.slice(1)).toEqual(session.messages.slice(10));
+    expect(searchSessions("message", sessionsDir).map((hit) => hit.messageIndex)).toContain(0);
 
     expect(readLog(storeDir, SESSION_ID).some((r) => r.kind === "compaction-barrier")).toBe(true);
 
@@ -4824,6 +4998,53 @@ describe("run (/compact)", () => {
     expect(readLog(checkpointStoreDir(checkpointsDir, worktree), SESSION_ID)).toEqual([]);
   });
 
+  test("a too-short session with one oversized paste still trims and persists", async () => {
+    const paste = `head${"x".repeat(200_000)}tail-sentinel${"y".repeat(200_000)}`;
+    const session = makeSession([
+      { role: "user", content: "u0" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "u2" },
+      { role: "user", content: paste },
+    ]);
+    saveSession(session, sessionsDir);
+
+    let doGenerateCalls = 0;
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        doGenerateCalls++;
+        throw new Error("must not be called: this session has too little history to compact");
+      },
+    });
+
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (msg: string) => logs.push(String(msg));
+    try {
+      await getCompact().run(
+        session,
+        [],
+        { sessionsDir, checkpointsDir, configDir },
+        testPresenter({ sessionsDir }, session),
+        {
+          authConfigDir: configDir,
+          getGroqModel: () => model,
+        },
+      );
+    } finally {
+      console.log = originalLog;
+    }
+
+    expect(doGenerateCalls).toBe(0);
+    expect(logs.some((line) => line.includes("characters omitted"))).toBe(true);
+    expect(logs).toContain("Not enough history to compact.");
+    const saved = loadSession<ModelMessage>(SESSION_ID, sessionsDir);
+    const last = saved.messages.at(-1);
+    expect(JSON.stringify(last?.content)).toContain("characters omitted");
+    expect(JSON.stringify(last?.content)).toContain("head");
+    expect(JSON.stringify(last?.content)).not.toContain("tail-sentinel");
+    expect(readLog(checkpointStoreDir(checkpointsDir, worktree), SESSION_ID)).toEqual([]);
+  });
+
   test("cancelled compaction is a strict no-op and reports the cancelling signal to the presenter", async () => {
     seedCheckpointLog();
     const session = makeSession(longMessages(30));
@@ -4886,6 +5107,50 @@ describe("run (/compact)", () => {
     expect(readLog(checkpointStoreDir(checkpointsDir, worktree), SESSION_ID)).toEqual([]);
     expect(messages).toEqual(["⚙ compacting…"]);
     expect(cancelledSignal).toBe("SIGINT");
+  });
+
+  test("a reasoning-only summarizer fails compaction and leaves the saved session uncompacted", async () => {
+    seedCheckpointLog();
+    const session = makeSession(longMessages(30));
+    saveSession(session, sessionsDir);
+    const before = loadSession(SESSION_ID, sessionsDir);
+
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => ({
+        content: [{ type: "reasoning", text: "Let me plan the sections first." }],
+        finishReason: { unified: "stop" as const, raw: undefined },
+        usage: compactionUsage(20, 10),
+        warnings: [],
+      }),
+    });
+
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (msg: string) => logs.push(String(msg));
+    let thrown: unknown;
+    try {
+      await getCompact().run(
+        session,
+        [],
+        { sessionsDir, checkpointsDir, configDir },
+        testPresenter({ sessionsDir }, session),
+        {
+          authConfigDir: configDir,
+          getGroqModel: () => model,
+        },
+      );
+    } catch (err) {
+      thrown = err;
+    } finally {
+      console.log = originalLog;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toMatch(/compaction/i);
+    expect(model.doGenerateCalls).toHaveLength(2);
+    expect(logs).toEqual(["⚙ compacting…"]);
+    expect(loadSession(SESSION_ID, sessionsDir)).toEqual(before);
+    expect(readLog(checkpointStoreDir(checkpointsDir, worktree), SESSION_ID)).toEqual([]);
   });
 
   test("a successful compaction frees the onSignalCancel slot, so a later signal is not silently swallowed", async () => {
@@ -4977,7 +5242,8 @@ describe("run (/compact)", () => {
     });
 
     expect(updated?.permissionMode).toBe("read-only");
-    expect(updated?.messages.length).toBeLessThan(session.messages.length);
+    expect(updated?.messages.length).toBe(session.messages.length);
+    expect(updated?.compact?.status).toBe("compacted");
   });
 });
 

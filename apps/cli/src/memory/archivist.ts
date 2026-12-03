@@ -6,6 +6,7 @@ import {
   DEFAULT_CONTEXT_WINDOW_SIZE,
   type LoopEvent,
   runLoop,
+  usableInputTokens,
 } from "../loop/loop";
 import { type CostReport, reportFromCatalogPricing } from "../provider/cost";
 import type { SessionState } from "../session/session";
@@ -45,12 +46,26 @@ export const ARCHIVIST_NEAR_COMPACTION_FRACTION = 0.9;
 
 export type ArchivistState = {
   toolCallsSinceRun: number;
-  messageCursor: number;
-  messages: ModelMessage[];
+  readonly messageCursor: number;
+  readonly messages: ModelMessage[];
+  readonly transcriptGeneration: number;
   lastInputTokens: number | undefined;
   inflight: Promise<void>;
   lastReport: ArchivistReport | undefined;
 };
+
+type MutableArchivistState = Omit<
+  ArchivistState,
+  "messageCursor" | "messages" | "transcriptGeneration"
+> & {
+  messageCursor: number;
+  messages: ModelMessage[];
+  transcriptGeneration: number;
+};
+
+function mutateArchivist(state: ArchivistState): MutableArchivistState {
+  return state as MutableArchivistState;
+}
 
 export function createArchivistState(
   session: SessionState<ModelMessage>,
@@ -58,8 +73,9 @@ export function createArchivistState(
 ): ArchivistState {
   return {
     toolCallsSinceRun: 0,
-    messageCursor,
+    messageCursor: messageCursor > session.messages.length ? 0 : messageCursor,
     messages: session.messages,
+    transcriptGeneration: 0,
     lastInputTokens: undefined,
     inflight: Promise.resolve(),
     lastReport: undefined,
@@ -82,35 +98,40 @@ export function drainArchivist(state: ArchivistState): Promise<void> {
   return state.inflight;
 }
 
-export function resetArchivistForRewind(state: ArchivistState, messages: ModelMessage[]): void {
-  state.messageCursor = 0;
-  state.messages = messages;
+export function replaceArchivistTranscript(state: ArchivistState, messages: ModelMessage[]): void {
+  const next = mutateArchivist(state);
+  next.transcriptGeneration++;
+  next.messageCursor = 0;
+  next.messages = messages;
 }
 
 export function observeArchivistEvent(state: ArchivistState, event: LoopEvent): void {
-  if (event.type === "messages-updated") state.messages = event.messages;
+  if (event.type === "messages-updated") mutateArchivist(state).messages = event.messages;
   if (event.type === "tool-call") state.toolCallsSinceRun++;
   if (event.type === "usage")
     state.lastInputTokens = event.usage.inputTokens ?? state.lastInputTokens;
 
-  if (event.type === "compacted") state.messageCursor = 0;
+  if (event.type === "compacted") {
+    const next = mutateArchivist(state);
+    next.transcriptGeneration++;
+    next.messageCursor = 0;
+  }
 }
 
 export type ArchivistTrigger = "tool-count" | "near-compaction" | "idle-timeout";
 
 export function shouldRunArchivist(
   state: ArchivistState,
-  contextWindowSize: number | undefined,
+  usableInput: number | undefined,
   compactionThreshold: number,
   enabled: boolean,
 ): ArchivistTrigger | undefined {
   if (!enabled) return undefined;
   if (state.toolCallsSinceRun >= ARCHIVIST_TOOL_CALL_INTERVAL) return "tool-count";
   if (
-    contextWindowSize !== undefined &&
+    usableInput !== undefined &&
     state.lastInputTokens !== undefined &&
-    state.lastInputTokens / contextWindowSize >=
-      compactionThreshold * ARCHIVIST_NEAR_COMPACTION_FRACTION
+    state.lastInputTokens / usableInput >= compactionThreshold * ARCHIVIST_NEAR_COMPACTION_FRACTION
   ) {
     return "near-compaction";
   }
@@ -165,6 +186,7 @@ export async function runArchivist(args: {
   route: { model: string; provider: ModelProvider };
   catalog: ModelCatalog;
   contextWindow: number | undefined;
+  maxOutputTokens?: number;
   reasoningEffort?: string;
   signal: AbortSignal;
   onWarning: (message: string) => void;
@@ -180,15 +202,18 @@ export async function runArchivist(args: {
 }): Promise<ArchivistReport | undefined> {
   if (args.signal.aborted) return undefined;
 
+  const transcriptGeneration = args.state.transcriptGeneration;
   const transcript = args.state.messages.slice(args.state.messageCursor);
 
-  const goal = buildArchivistGoal(transcript, loadMemory(args.ctx), args.trigger);
+  const memory = loadMemory(args.ctx);
+  const goal = buildArchivistGoal(transcript, memory, args.trigger);
 
   const staged: ArchivistStagedWrite[] = [];
   const tools: ToolSet = {
     memory_write: makeMemoryWriteTool(args.ctx, {
       forceStage: args.forceStage === true,
       onStaged: (p) => staged.push({ kind: "memory", id: p.id, label: pendingLabel(p) }),
+      shown: memory,
     }),
 
     skill_write: makeSkillWriteTool(args.ctx, {
@@ -203,6 +228,7 @@ export async function runArchivist(args: {
     catalog: args.catalog,
 
     contextWindowSize: args.contextWindow,
+    maxOutputTokens: args.maxOutputTokens,
     permissionMode: () => "auto",
     allowedTools: [],
     pathDenials: [],
@@ -231,6 +257,11 @@ export async function runArchivist(args: {
     return undefined;
   }
   if (args.signal.aborted) return undefined;
+  if (result.doneReason === undefined) {
+    args.state.toolCallsSinceRun = 0;
+    args.onWarning(`archivist run failed: ${result.summary}`);
+    return undefined;
+  }
 
   const usage: LanguageModelUsage = {
     inputTokens: result.usage.inputTokens,
@@ -245,7 +276,9 @@ export async function runArchivist(args: {
   };
   const cost = reportFromCatalogPricing(args.route.model, args.route.provider, usage, args.catalog);
 
-  args.state.messageCursor = args.state.messages.length;
+  if (args.state.transcriptGeneration === transcriptGeneration) {
+    mutateArchivist(args.state).messageCursor = args.state.messages.length;
+  }
   args.state.toolCallsSinceRun = 0;
 
   const report: ArchivistReport = {
@@ -264,6 +297,7 @@ export async function maybeRunArchivist(args: {
   state: ArchivistState;
   ctx: MemoryContext;
   contextWindow: number | undefined;
+  maxOutputTokens?: number;
 
   compactionThreshold?: number;
   model: LanguageModel;
@@ -283,13 +317,11 @@ export async function maybeRunArchivist(args: {
 }): Promise<ArchivistReport | undefined> {
   if (args.signal.aborted) return undefined;
 
-  if (args.state.messageCursor > args.state.messages.length) args.state.messageCursor = 0;
-
   const enabled = loadMemoryConfig(args.ctx.configDir).archivistEnabled;
 
   const trigger = shouldRunArchivist(
     args.state,
-    args.contextWindow ?? DEFAULT_CONTEXT_WINDOW_SIZE,
+    usableInputTokens(args.contextWindow ?? DEFAULT_CONTEXT_WINDOW_SIZE, args.maxOutputTokens),
     args.compactionThreshold ?? DEFAULT_COMPACTION_THRESHOLD,
     enabled,
   );
@@ -304,6 +336,7 @@ export async function maybeRunArchivist(args: {
     route: args.route,
     catalog: args.catalog,
     contextWindow: childEntry?.contextWindow ?? args.contextWindow,
+    maxOutputTokens: childEntry?.maxOutputTokens ?? args.maxOutputTokens,
     reasoningEffort: args.reasoningEffort,
     signal: args.signal,
     onWarning: args.onWarning,

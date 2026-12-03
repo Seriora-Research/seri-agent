@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { createInterface, type Interface } from "node:readline";
 import { parseArgs } from "node:util";
 import { flushSync } from "@opentui/react";
-import { DaemonClient, isLoopDaemonEvent } from "@seri/daemon-client";
+import { DaemonClient, isLoopDaemonEvent, snapshotProcessEnv } from "@seri/daemon-client";
 import {
   findCatalogEntry,
   type ModelCatalog,
@@ -11,7 +12,7 @@ import {
   type ModelProvider,
 } from "@seri/model-catalog";
 import type { Plan } from "@seri/plans";
-import type { LanguageModel, LanguageModelUsage, ModelMessage, ToolSet } from "ai";
+import type { LanguageModel, LanguageModelUsage, ModelMessage, ToolSet, UserContent } from "ai";
 import { createElement } from "react";
 import pkg from "../package.json";
 import { onAbort } from "./abort";
@@ -47,6 +48,7 @@ import {
   archivistLine,
   archivistStagedLines,
   archivistStatsLine,
+  messageTrimLine,
   printCost,
   printEvent,
   printGrantPersisted,
@@ -70,8 +72,12 @@ import {
   type VerifyConfig,
 } from "./config/config";
 import {
+  currentProfile,
+  getBaseConfigDir,
   getConfigDir,
+  getDaemonDescriptorPath,
   getTrajectoriesDir,
+  profileDir,
   profileNameError,
   resolveProfile,
   resolveUserHome,
@@ -91,16 +97,27 @@ import type { PermissionMode } from "./gate/gate";
 import { locationForCall } from "./gate/workingDir";
 import { decideHooksCommand } from "./hooks/commands";
 import type { HooksLoad } from "./hooks/registry";
-import { compactMessages, findSafeEvictionBoundary } from "./loop/compaction";
+import { type ImageBytes, userContentFrom } from "./imageParts";
+import { findSafeEvictionBoundary } from "./loop/compaction";
+import {
+  applyOversizedTrim,
+  compactConversation,
+  createConversation,
+  snapshotOf,
+  windowOf,
+} from "./loop/conversation";
 import {
   type ApprovalAnswer,
   type ApprovalDetail,
   type ApprovalPrompt,
+  DEFAULT_CONTEXT_WINDOW_SIZE,
   DEFAULT_PRESERVE_RECENT_TOKENS,
   type LoopEvent,
   type runLoop as runLoopReal,
+  usableInputTokens,
 } from "./loop/loop";
-import { createSessionDial, fetchCatalog, isAuthRequired } from "./mcp/client";
+import { type MaxDuration, parseMaxDuration } from "./loop/timeLimit";
+import { closeMcpClients, createSessionDial, fetchCatalog, isAuthRequired } from "./mcp/client";
 import {
   decideMcpCommand,
   type McpRegistryChange,
@@ -115,12 +132,18 @@ import {
   type ArchivistState,
   createArchivistState,
   drainArchivist,
-  resetArchivistForRewind,
+  replaceArchivistTranscript,
 } from "./memory/archivist";
 import { decideMemoryCommand, memoryDiffLines, memoryPanelRows } from "./memory/commands";
 import { type LoadedMemory, loadMemory } from "./memory/store";
 import { type PromptChannel, parsePromptChannel } from "./permissions/promptChannel";
-import { effectiveTools, isPersistableTool, loadGrants, rememberGrant } from "./permissions/store";
+import {
+  effectiveTools,
+  isPersistableTool,
+  isUsablePermissionsDir,
+  loadGrants,
+  rememberGrant,
+} from "./permissions/store";
 import { unlinkPlanFile } from "./plan/files";
 import {
   isPlanOverlayOn,
@@ -136,6 +159,7 @@ import {
   getModelCatalog,
   isCodexPlanCatalogApplied,
   prewarmModelCatalog,
+  snapshotModelCatalog,
 } from "./provider/catalog";
 import type { CostReport } from "./provider/cost";
 import { DEFAULT_PROVIDER, persistDefaultModel, resolveDefaultModel } from "./provider/defaults";
@@ -178,10 +202,12 @@ import { configDirForStore, SessionDatabase } from "./session/database";
 import { type SessionState, saveSession } from "./session/session";
 import { deliverSignal, onSignalCancel, raiseSignal } from "./signals";
 import { decideSkillsCommand, skillsPanelRows } from "./skills/commands";
-import { readSkillBody, type SkillRegistry, substituteSkillArgs } from "./skills/registry";
+import { refreshPreparedSkills } from "./skills/refresh";
+import { loadSkill, type SkillRegistry } from "./skills/registry";
 import type { AgentRegistry, AgentSpec } from "./subagents/registry";
 import { grep as grepReal } from "./tools/grep";
 import { probeRipgrep } from "./tools/selftest";
+import { ToolSpawnEnv } from "./tools/toolSpawnEnv";
 import { createTrajectoryWriter, type TrajectoryWriter } from "./trajectory/writer";
 import { App } from "./tui/app";
 import { chromeLoadFromFetch } from "./tui/routes/chrome/ChromePanel";
@@ -207,6 +233,7 @@ import {
   rerouteNotice,
   resolveModelRoute,
   runStart,
+  wantsWelcomeSplash,
 } from "./runtime/prepare";
 
 export type { PreMountMessage, PreparedRun, RunSession };
@@ -472,24 +499,49 @@ async function compactCommand(
   presenter: CommandPresenter,
   deps: CliDeps = {},
 ): Promise<void> {
-  const evictBoundary = findSafeEvictionBoundary(session.messages, DEFAULT_PRESERVE_RECENT_TOKENS);
+  const conversation = createConversation(session.messages, session.compact);
+  const configDir = deps.authConfigDir ?? getConfigDir();
+  const requested =
+    session.model === undefined
+      ? resolveDefaultModel(configDir)
+      : { model: session.model, provider: session.provider };
+  const catalog = await snapshotModelCatalog(undefined, printWarning, configDir);
+  const catalogEntry = findCatalogEntry(
+    catalog,
+    requested.model,
+    requested.provider ?? DEFAULT_PROVIDER,
+  );
+  const usableInput = usableInputTokens(
+    catalogEntry?.contextWindow ?? DEFAULT_CONTEXT_WINDOW_SIZE,
+    catalogEntry?.maxOutputTokens,
+  );
+  const trims = applyOversizedTrim(conversation, usableInput);
+  if (trims.length > 0) {
+    await presenter.sessionUpdated({
+      ...presenter.currentSession(),
+      ...snapshotOf(conversation),
+    });
+    presenter.message(messageTrimLine(trims));
+  }
+  const evictBoundary = findSafeEvictionBoundary(
+    windowOf(conversation),
+    DEFAULT_PRESERVE_RECENT_TOKENS,
+  );
   if (evictBoundary === null) {
     presenter.message("Not enough history to compact.");
     return;
   }
   presenter.message("⚙ compacting…");
 
-  const configDir = deps.authConfigDir ?? getConfigDir();
-  const requested =
-    session.model === undefined
-      ? resolveDefaultModel(configDir)
-      : { model: session.model, provider: session.provider };
-  const { model, route } = await resolveModelRoute(
-    requested,
-    configDir,
-    session.id,
-    deps,
-    printWarning,
+  const {
+    model,
+    route,
+    catalog: liveCatalog,
+  } = await resolveModelRoute(requested, configDir, session.id, deps, printWarning);
+  const liveEntry = findCatalogEntry(liveCatalog, route.model, route.provider);
+  const liveUsable = usableInputTokens(
+    liveEntry?.contextWindow ?? DEFAULT_CONTEXT_WINDOW_SIZE,
+    liveEntry?.maxOutputTokens,
   );
 
   const controller = new AbortController();
@@ -498,12 +550,13 @@ async function compactCommand(
     cancelledSignal = signal;
     controller.abort();
   });
-  let compacted: Awaited<ReturnType<typeof compactMessages>>;
+  let compacted: Awaited<ReturnType<typeof compactConversation>>;
   try {
     const customInstructions = args.join(" ").trim();
-    compacted = await compactMessages(session.messages, model, evictBoundary, controller.signal, {
+    compacted = await compactConversation(conversation, model, controller.signal, {
       stream: route.credential === "subscription" && route.provider === "openai",
       customInstructions: customInstructions.length > 0 ? customInstructions : undefined,
+      usableInput: liveUsable,
     });
   } catch (err) {
     if (controller.signal.aborted) {
@@ -515,7 +568,22 @@ async function compactCommand(
     unregisterCancel();
   }
 
-  await presenter.sessionUpdated({ ...presenter.currentSession(), messages: compacted.messages });
+  if (compacted.status === "skipped") {
+    if (compacted.trims.length > 0) {
+      await presenter.sessionUpdated({
+        ...presenter.currentSession(),
+        ...snapshotOf(conversation),
+      });
+      presenter.message(messageTrimLine(compacted.trims));
+    }
+    presenter.message("Not enough history to compact.");
+    return;
+  }
+
+  await presenter.sessionUpdated({
+    ...presenter.currentSession(),
+    ...snapshotOf(conversation),
+  });
   const { storeDir } = checkpointTarget(session, dirs);
   try {
     appendBarrier(storeDir, session.id, "compaction");
@@ -526,6 +594,7 @@ async function compactCommand(
     );
   }
   presenter.usageAccrued(compacted.usage);
+  if (compacted.trims.length > 0) presenter.message(messageTrimLine(compacted.trims));
   presenter.message(`⚙ compacted ${compacted.evictedCount} messages`);
 }
 
@@ -650,9 +719,11 @@ const PARSE_OPTIONS = {
   resume: { type: "string" },
   continue: { type: "boolean" },
   "max-turns": { type: "string" },
+  "max-duration": { type: "string" },
   "dangerously-skip-permissions": { type: "boolean" },
   "permission-prompts": { type: "string" },
   profile: { type: "string" },
+  scrub: { type: "boolean" },
 } as const;
 
 type ParsedArgs = {
@@ -663,12 +734,15 @@ type ParsedArgs = {
     resume?: string;
     continue?: boolean;
     "max-turns"?: string;
+    "max-duration"?: string;
     "dangerously-skip-permissions"?: boolean;
     "permission-prompts"?: string;
     profile?: string;
+    scrub?: boolean;
   };
   positionals: string[];
   maxTurns: number | undefined;
+  maxDuration: MaxDuration | undefined;
   skipPermissions: boolean;
   promptChannel: PromptChannel;
   verbEscaped: boolean;
@@ -717,6 +791,15 @@ function parseCliArgs(argv: string[]): ParsedArgs | number {
     maxTurns = Number(maxTurnsRaw);
   }
 
+  const maxDurationRaw = values["max-duration"];
+  let maxDuration: MaxDuration | undefined;
+  if (maxDurationRaw !== undefined) {
+    const parsed = parseMaxDuration(maxDurationRaw);
+    if (typeof parsed === "object")
+      return usageError(`Invalid --max-duration value: ${maxDurationRaw} (${parsed.error})`);
+    maxDuration = parsed;
+  }
+
   const promptChannel = parsePromptChannel(values["permission-prompts"]);
   if (typeof promptChannel === "object") return usageError(promptChannel.error);
 
@@ -737,6 +820,7 @@ function parseCliArgs(argv: string[]): ParsedArgs | number {
     values,
     positionals,
     maxTurns,
+    maxDuration,
     skipPermissions: values["dangerously-skip-permissions"] === true,
     promptChannel,
     verbEscaped,
@@ -809,12 +893,22 @@ async function handleExecCommand(
   positionals: string[],
   deps: CliDeps,
   promptChannel: PromptChannel,
+  maxDuration: MaxDuration | undefined,
 ): Promise<number | undefined> {
   if (positionals[0] !== "exec") return undefined;
   const task = positionals.slice(1).join(" ").trim();
   if (task.length === 0) return usageError("seri exec requires a task");
+  const { profile, source } = currentProfile();
+  if (source !== "default" && !isUsablePermissionsDir(profileDir(profile))) {
+    console.error("unknown profile");
+    return 1;
+  }
   const configDir = deps.authConfigDir ?? getConfigDir();
-  const descriptor = readDaemonDescriptorFile(configDir);
+  const descriptor =
+    readDaemonDescriptorFile(configDir) ??
+    (source !== "default" && !existsSync(getDaemonDescriptorPath(configDir))
+      ? readDaemonDescriptorFile(getBaseConfigDir())
+      : undefined);
   if (descriptor === undefined) {
     console.error("no daemon is running for this profile — start one with seri serve");
     return 1;
@@ -835,7 +929,10 @@ async function handleExecCommand(
     for await (const event of client.startTurn({
       task,
       cwd: process.cwd(),
+      env: snapshotProcessEnv(),
+      ...(source === "default" ? {} : { profile }),
       ...(promptChannel === "none" ? { permissionPrompts: "none" as const } : {}),
+      ...(maxDuration === undefined ? {} : { maxDurationSeconds: maxDuration }),
     })) {
       turnId = event.turnId;
       if (cancelRequested) {
@@ -864,6 +961,7 @@ async function handleExecCommand(
 async function handleDoctorCommand(
   positionals: string[],
   deps: CliDeps,
+  scrub: boolean,
 ): Promise<number | undefined> {
   if (positionals[0] !== "doctor") return undefined;
   if (positionals.length !== 1) {
@@ -878,6 +976,7 @@ async function handleDoctorCommand(
     arch: process.arch,
     cwd: process.cwd(),
     configDir: deps.authConfigDir ?? getConfigDir(),
+    scrub,
   });
   printDoctorReport(checks);
   return doctorExitCode(checks);
@@ -913,6 +1012,7 @@ export type RunContext = CommandDirs & {
   taskText: string;
   permissionsDir: string;
   cwd: string;
+  env: ToolSpawnEnv;
   database?: SessionDatabase;
 };
 
@@ -931,7 +1031,7 @@ function pushTranscriptLine(
   dispatch({ type: "transcript-append", line, muted: opts?.muted, markdown: opts?.markdown });
 }
 
-function withUserTurn(messages: ModelMessage[], content: string): ModelMessage[] {
+function withUserTurn(messages: ModelMessage[], content: UserContent): ModelMessage[] {
   const last = messages[messages.length - 1];
   if (last?.role !== "user") return [...messages, { role: "user", content }];
   return [
@@ -1016,6 +1116,7 @@ async function runTui(
   ctx: RunContext,
   deps: CliDeps,
   maxTurns: number | undefined,
+  maxDuration: MaxDuration | undefined,
   skipPermissions: boolean,
   promptChannel: PromptChannel,
   queuedTask?: string,
@@ -1043,16 +1144,26 @@ async function runTui(
     liveState = tuiReducer(liveState, action);
     reactDispatch?.(action);
   };
+  const pendingImages: ImageBytes[] = [];
   const echoUserInput = (text: string): void => {
-    dispatch({ type: "transcript-append", line: `> ${text.trim()}`, role: "user", flush: false });
+    const shown =
+      text.trim().length > 0 ? text.trim() : pendingImages.map((image) => image.mime).join(", ");
+    dispatch({ type: "transcript-append", line: `> ${shown}`, role: "user", flush: false });
     dispatch({ type: "command-error-cleared" });
   };
+  function consumeUserContent(text: string): UserContent {
+    return userContentFrom(text, pendingImages.splice(0, pendingImages.length));
+  }
   let turnInFlight = false;
   let cancelDelivered = false;
   let queueIds = 0;
   const nextQueueId = (): string => `q${++queueIds}`;
   let currentTurn: Promise<void> = Promise.resolve();
   let quitting = false;
+  // bindSession is async (await close). Keep that wait off turnInFlight so /exit
+  // does not deliverSignal against an empty cancel slot. Input stays locked via this.
+  let sessionRebind: Promise<unknown> | undefined;
+  const inputLocked = (): boolean => turnInFlight || sessionRebind !== undefined;
 
   let usage: RunUsage = { inputTokens: undefined, outputTokens: undefined };
   let cost: CostReport | undefined;
@@ -1194,7 +1305,7 @@ async function runTui(
     currentTurn = runTurn(
       {
         ...liveState.session,
-        messages: withUserTurn(liveState.session.messages, prompt),
+        messages: withUserTurn(liveState.session.messages, consumeUserContent(prompt)),
       },
       prompt,
     );
@@ -1420,7 +1531,7 @@ async function runTui(
     inputText?: string,
     directDispatch?: { agent: AgentSpec; goal: string },
   ): Promise<void> {
-    if (reactDispatch === undefined || turnInFlight) return;
+    if (reactDispatch === undefined || inputLocked()) return;
     turnInFlight = true;
     ranAnyTurn = true;
     const { id: sessionId, provider: requestedProvider } = session as RunSession;
@@ -1557,6 +1668,7 @@ async function runTui(
               pushTranscriptLine(dispatch, report.summary, { muted: true, markdown: true });
             }
           },
+          maxDuration,
         },
       );
       usage = {
@@ -1616,19 +1728,27 @@ async function runTui(
         ranAnyTurn,
       });
     };
+    const finishAfterClose = async (): Promise<void> => {
+      if (sessionRebind !== undefined) {
+        try {
+          await sessionRebind;
+        } catch {
+          // bindSession already dispatched command-error
+        }
+      }
+      await drainArchivist(archivistState);
+      await closeMcpClients(prepared.mcpClients, printWarning);
+      finishQuit();
+    };
     if (turnInFlight) {
       flushSync(() =>
         pushTranscriptLine(dispatch, "quitting — cancelling the in-flight turn, Ctrl-C to force"),
       );
       await renderer.idle();
       deliverSignal("SIGINT");
-      void currentTurn.then(async () => {
-        await drainArchivist(archivistState);
-        finishQuit();
-      });
+      void currentTurn.then(finishAfterClose);
     } else {
-      await drainArchivist(archivistState);
-      finishQuit();
+      await finishAfterClose();
     }
   }
 
@@ -1645,7 +1765,10 @@ async function runTui(
     },
     "/model": async () => {
       try {
-        prepared.catalog = await catalogForModelPicker(prepared.catalog, configDir);
+        prepared.catalog = await catalogForModelPicker(
+          await getModelCatalog(undefined, undefined, configDir),
+          configDir,
+        );
         dispatch({
           type: "model-picker-requested",
           entries: decideModelPickerOpen(
@@ -1669,13 +1792,10 @@ async function runTui(
     },
     "/effort": async (args) => {
       try {
+        const catalog = await getModelCatalog(undefined, undefined, configDir);
+        prepared.catalog = catalog;
         if (args.length === 0) {
-          const opened = decideEffortOpen(
-            prepared.catalog,
-            configDir,
-            liveState.session,
-            prepared.plan,
-          );
+          const opened = decideEffortOpen(catalog, configDir, liveState.session, prepared.plan);
           if (opened === null) {
             dispatch({
               type: "command-error",
@@ -1865,7 +1985,7 @@ async function runTui(
       }
     },
     "/plan": (args) => {
-      if (turnInFlight) {
+      if (inputLocked()) {
         dispatch({
           type: "command-error",
           message: "A turn is already running; wait for it to finish before submitting another.",
@@ -1894,7 +2014,7 @@ async function runTui(
       currentTurn = runTurn(
         {
           ...liveState.session,
-          messages: withUserTurn(liveState.session.messages, task),
+          messages: withUserTurn(liveState.session.messages, consumeUserContent(task)),
         },
         task,
       );
@@ -1907,7 +2027,7 @@ async function runTui(
   }
 
   function drainQueue(): void {
-    if (turnInFlight) return;
+    if (inputLocked()) return;
     if (quitting) return;
     if (liveState.plan.kind === "reviewing") return;
     if (liveState.queue.editing) return;
@@ -1919,6 +2039,7 @@ async function runTui(
 
   async function onSubmit(value: string, fromDrain = false): Promise<void> {
     if (reactDispatch === undefined) return;
+    if (quitting) return;
     if (liveState.queue.editing) {
       const edited = value.trim();
       dispatch(
@@ -1930,7 +2051,7 @@ async function runTui(
       return;
     }
     const trimmed = value.trim();
-    if (trimmed.length === 0) return;
+    if (trimmed.length === 0 && pendingImages.length === 0) return;
     const bangCommand = parseBangLine(trimmed);
     if (bangCommand !== undefined) {
       echoUserInput(value);
@@ -1951,11 +2072,18 @@ async function runTui(
       }
       return;
     }
+    refreshPreparedSkills(prepared, configDir, (message) => printWarning(message));
+    if (liveState.session.systemPrompt !== prepared.session.systemPrompt) {
+      dispatch({
+        type: "session-updated",
+        session: { ...liveState.session, systemPrompt: prepared.session.systemPrompt },
+      });
+    }
     const [name = "", ...args] = trimmed.split(/\s+/).filter(Boolean);
     const spec = commandByName(name);
     if (
       !fromDrain &&
-      (turnInFlight || liveState.queue.items.length > 0 || liveState.plan.kind === "reviewing") &&
+      (inputLocked() || liveState.queue.items.length > 0 || liveState.plan.kind === "reviewing") &&
       startsATurn(name, trimmed, prepared)
     ) {
       dispatch({ type: "queue-appended", id: nextQueueId(), text: value });
@@ -1963,6 +2091,13 @@ async function runTui(
     }
     echoUserInput(value);
     if (spec !== undefined && isTuiClaimed(spec)) {
+      if (name !== "/exit" && sessionRebind !== undefined) {
+        dispatch({
+          type: "command-error",
+          message: `${name}: can't run while a turn is in flight.`,
+        });
+        return;
+      }
       if (!spec.accepts(args)) {
         dispatch({ type: "command-error", message: `${name}: invalid arguments.` });
         return;
@@ -1984,7 +2119,7 @@ async function runTui(
           return;
         }
         if (skill !== undefined) {
-          if (turnInFlight) {
+          if (inputLocked()) {
             dispatch({
               type: "command-error",
               message:
@@ -1994,7 +2129,7 @@ async function runTui(
           }
           let prompt: string;
           try {
-            prompt = substituteSkillArgs(readSkillBody(skill), trimmed.slice(name.length).trim());
+            prompt = loadSkill(skill, trimmed.slice(name.length).trim());
           } catch (err) {
             dispatch({ type: "command-error", message: messageOf(err) });
             return;
@@ -2007,7 +2142,7 @@ async function runTui(
           currentTurn = runTurn(
             {
               ...liveState.session,
-              messages: withUserTurn(liveState.session.messages, prompt),
+              messages: withUserTurn(liveState.session.messages, consumeUserContent(prompt)),
             },
             prompt,
           );
@@ -2019,7 +2154,7 @@ async function runTui(
           dispatch({ type: "command-error", message: `${name}: usage ${name} <task>` });
           return;
         }
-        if (turnInFlight) {
+        if (inputLocked()) {
           dispatch({
             type: "command-error",
             message: "A turn is already running; wait for it to finish before submitting another.",
@@ -2029,7 +2164,7 @@ async function runTui(
         currentTurn = runTurn(liveState.session, goal, { agent, goal });
         return;
       }
-      if (turnInFlight) {
+      if (inputLocked()) {
         dispatch({
           type: "command-error",
           message: "A turn is already running; wait for it to finish before submitting another.",
@@ -2039,7 +2174,7 @@ async function runTui(
       currentTurn = runTurn(
         {
           ...liveState.session,
-          messages: withUserTurn(liveState.session.messages, trimmed),
+          messages: withUserTurn(liveState.session.messages, consumeUserContent(trimmed)),
         },
         trimmed,
       );
@@ -2049,7 +2184,7 @@ async function runTui(
       dispatch({ type: "command-error", message: `${name}: invalid arguments.` });
       return;
     }
-    if (turnInFlight && command.mutatesRunState === true) {
+    if (inputLocked() && command.mutatesRunState === true) {
       dispatch({
         type: "command-error",
         message: `${name}: can't run while a turn is in flight.`,
@@ -2058,6 +2193,7 @@ async function runTui(
     }
     if (command.mutatesRunState === true) turnInFlight = true;
     const sessionIdBeforeCommand = liveState.session.id;
+    const messagesBeforeCommand = liveState.session.messages;
     const foldUsage = (u: LanguageModelUsage): void => {
       usage = {
         inputTokens: addTokens(usage.inputTokens, u.inputTokens),
@@ -2081,8 +2217,9 @@ async function runTui(
           deps,
         );
       }
-      if (name === "/rewind") {
-        resetArchivistForRewind(archivistState, liveState.session.messages);
+      if (liveState.session.messages !== messagesBeforeCommand) {
+        replaceArchivistTranscript(archivistState, liveState.session.messages);
+        ctx.database?.setArchivistCursor(liveState.session.id, archivistState.messageCursor);
       }
     } catch (err) {
       dispatch({
@@ -2092,19 +2229,24 @@ async function runTui(
     } finally {
       if (command.mutatesRunState === true) turnInFlight = false;
       if (liveState.session.id !== sessionIdBeforeCommand) {
+        const rebound = bindSession(
+          prepared,
+          liveState.session as RunSession,
+          configDir,
+          ctx.permissionsDir,
+          ctx.env,
+          printWarning,
+        );
+        sessionRebind = rebound;
         try {
-          archivistState = bindSession(
-            prepared,
-            liveState.session as RunSession,
-            configDir,
-            ctx.permissionsDir,
-            printWarning,
-          );
+          archivistState = await rebound;
         } catch (err) {
           dispatch({
             type: "command-error",
             message: `session switched to ${liveState.session.id} but checkpointing could not be rebound; restart seri before making further edits: ${messageOf(err)}`,
           });
+        } finally {
+          if (sessionRebind === rebound) sessionRebind = undefined;
         }
       }
       // Windows can throw EPERM/EBUSY on the removal half after checkout already rewrote the worktree.
@@ -2137,6 +2279,10 @@ async function runTui(
         home: resolveUserHome(),
       },
       onSubmit,
+      onImagePaste: (image) => {
+        pendingImages.push(image);
+        dispatch({ type: "transcript-append", line: `pasted ${image.mime}`, muted: true });
+      },
       onSessionChange,
       onQuit: quit,
       onEscape,
@@ -2218,12 +2364,24 @@ async function runTui(
 export async function run(argv: string[], deps: CliDeps = {}): Promise<number> {
   const parsed = parseCliArgs(argv);
   if (typeof parsed === "number") return parsed;
-  const { values, positionals, maxTurns, skipPermissions, promptChannel, verbEscaped } = parsed;
+  const {
+    values,
+    positionals,
+    maxTurns,
+    maxDuration,
+    skipPermissions,
+    promptChannel,
+    verbEscaped,
+  } = parsed;
 
   const info = handleInfoFlags(values);
   if (info !== undefined) return info;
 
   if (values.selftest === true) return runSelftest(deps);
+
+  if (values.scrub === true && (verbEscaped || positionals[0] !== "doctor")) {
+    return usageError("--scrub is only valid with seri doctor");
+  }
 
   const isTTY = deps.isTTY ?? false;
 
@@ -2236,6 +2394,7 @@ export async function run(argv: string[], deps: CliDeps = {}): Promise<number> {
     permissionsDir: deps.permissionsDir ?? getConfigDir(),
     configDir: deps.authConfigDir ?? getConfigDir(),
     cwd: process.cwd(),
+    env: ToolSpawnEnv.inherited,
   };
 
   if (runStart(ctx) === "idle" && !isTTY) {
@@ -2249,10 +2408,14 @@ export async function run(argv: string[], deps: CliDeps = {}): Promise<number> {
   const serve = verbEscaped ? undefined : await handleServeCommand(positionals, deps);
   if (serve !== undefined) return serve;
 
-  const exec = verbEscaped ? undefined : await handleExecCommand(positionals, deps, promptChannel);
+  const exec = verbEscaped
+    ? undefined
+    : await handleExecCommand(positionals, deps, promptChannel, maxDuration);
   if (exec !== undefined) return exec;
 
-  const doctor = verbEscaped ? undefined : await handleDoctorCommand(positionals, deps);
+  const doctor = verbEscaped
+    ? undefined
+    : await handleDoctorCommand(positionals, deps, values.scrub === true);
   if (doctor !== undefined) return doctor;
 
   const updated = verbEscaped ? undefined : await handleUpdateCommand(positionals, deps);
@@ -2266,7 +2429,15 @@ export async function run(argv: string[], deps: CliDeps = {}): Promise<number> {
     if (database.configDir === configDirForStore(trajectoriesDir, "trajectories")) {
       database.importLegacyTrajectories(trajectoriesDir);
     }
-    return await finishCliRun(ctx, deps, maxTurns, skipPermissions, promptChannel, isTTY);
+    return await finishCliRun(
+      ctx,
+      deps,
+      maxTurns,
+      maxDuration,
+      skipPermissions,
+      promptChannel,
+      isTTY,
+    );
   } finally {
     database.close();
   }
@@ -2276,6 +2447,7 @@ async function finishCliRun(
   ctx: RunContext,
   deps: CliDeps,
   maxTurns: number | undefined,
+  maxDuration: MaxDuration | undefined,
   skipPermissions: boolean,
   promptChannel: PromptChannel,
   isTTY: boolean,
@@ -2283,12 +2455,15 @@ async function finishCliRun(
   prewarmModelCatalog();
 
   let queuedTask: string | undefined;
+  const start = runStart(ctx);
 
   if (isTTY) {
     try {
-      await runWelcomeSplash(ctx.configDir, deps, (task) => {
-        queuedTask = task;
-      });
+      if (wantsWelcomeSplash(start)) {
+        await runWelcomeSplash(ctx.configDir, deps, (task) => {
+          queuedTask = task;
+        });
+      }
       const zeroKeysConfigured = checkZeroKeysConfigured(ctx.configDir);
       if (typeof zeroKeysConfigured === "number") return zeroKeysConfigured;
       if (zeroKeysConfigured) {
@@ -2310,6 +2485,7 @@ async function finishCliRun(
         ctx,
         deps,
         maxTurns,
+        maxDuration,
         skipPermissions,
         promptChannel,
         queuedTask,
@@ -2318,7 +2494,6 @@ async function finishCliRun(
       return fatalDuringTui(err, prepared.preMountMessages);
     }
   } else {
-    const start = runStart(ctx);
     const shouldRunTurn =
       start === "task" || (start === "resume" && awaitsReply(prepared.session.messages));
     if (shouldRunTurn) {
@@ -2335,6 +2510,8 @@ async function finishCliRun(
           ? makeApprovalPrompt(deps.createInterface, () => prepared.session.cwd)
           : undefined,
         oneShotArchivist,
+        undefined,
+        { maxDuration },
       );
       await drainArchivist(oneShotArchivist);
       if (runResult.archivist === undefined && oneShotArchivist.lastReport !== undefined) {
@@ -2362,7 +2539,8 @@ async function finishCliRun(
   if (cost !== undefined) printCost(cost);
   if (archivist) console.log(archivistLine(archivist));
 
-  if (cancelledBy !== undefined) raiseSignal(cancelledBy);
+  // A Ctrl-C after the limit fired still fills cancelledBy, but the limit is what ended the run.
+  if (cancelledBy !== undefined && doneReason !== "timed-out") raiseSignal(cancelledBy);
 
   return exitCodeFromDriveResult(runResult);
 }

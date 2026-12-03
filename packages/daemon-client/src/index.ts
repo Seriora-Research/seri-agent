@@ -29,4 +29,6 @@ export {
   isDaemonEnvelope,
   isKnownDaemonEvent,
   isLoopDaemonEvent,
+  isTerminalDaemonEvent,
+  snapshotProcessEnv,
 } from "./protocol";

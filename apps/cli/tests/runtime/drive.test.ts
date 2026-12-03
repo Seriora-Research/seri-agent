@@ -1,38 +1,49 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, describe, expect, jest, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelMessage } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { ASK_USER_OVERLAY } from "../../src/ask-user/prompt";
 import { ASK_USER_TOOL_NAME } from "../../src/ask-user/types";
-import { loadVerifyConfig } from "../../src/config/config";
+import { loadVerifyConfig, setConfigValue } from "../../src/config/config";
 import type { PermissionMode } from "../../src/gate/gate";
 import type { HookRegistry, HookSpec } from "../../src/hooks/types";
 import type { LoopEvent, runLoop } from "../../src/loop/loop";
+import { type MaxDuration, parseMaxDuration, stopReasonOf } from "../../src/loop/timeLimit";
 import { createMcpClients } from "../../src/mcp/client";
+import { McpEndpoint } from "../../src/mcp/endpoint";
 import { toolFingerprint } from "../../src/mcp/registry";
 import { MCP_TOOL_NAME, mcpCallSubject } from "../../src/mcp/tool";
 import { type McpCatalog, type McpToolInfo, mcpGrantMatches } from "../../src/mcp/types";
 import {
+  ARCHIVIST_TOOL_CALL_INTERVAL,
   createArchivistState,
   drainArchivist,
-  ARCHIVIST_TOOL_CALL_INTERVAL,
 } from "../../src/memory/archivist";
 import { loadMemory } from "../../src/memory/store";
 import { loadGrants } from "../../src/permissions/store";
 import { PLAN_MODE_OVERLAY } from "../../src/plan/prompt";
 import { ASK_PLAN_QUESTIONS_TOOL_NAME, SUBMIT_PLAN_TOOL_NAME } from "../../src/plan/tools";
 import { DISPATCH_TOOL_NAME, toolDefinitions } from "../../src/provider/tools";
-import { TODO_TOOL_NAME } from "../../src/todo/tool";
-import { driveLoop, exitCodeFromDriveResult } from "../../src/runtime/drive";
+import { type DriveLoopOptions, driveLoop, exitCodeFromDriveResult } from "../../src/runtime/drive";
 import type { PreparedRun } from "../../src/runtime/prepare";
 import type { SessionState } from "../../src/session/session";
 import { deliverSignal, onSignalCancel } from "../../src/signals";
+import { loadSkillRegistry } from "../../src/skills/registry";
+import { SKILL_TOOL_NAME } from "../../src/skills/tool";
 import type { ChildEventPayload } from "../../src/subagents/dispatch";
 import { type AgentSpec, builtinRegistry, composeAddendum } from "../../src/subagents/registry";
+import { TODO_TOOL_NAME } from "../../src/todo/tool";
+import { ToolSpawnEnv } from "../../src/tools/toolSpawnEnv";
 import { expectNoBashFirstSteer } from "../agents/bashFirstSteer";
 import { fakeRunLoop } from "../cli/fakeRunLoop";
+
+function mcpEndpoint(raw: string): McpEndpoint {
+  const parsed = McpEndpoint.tryParse(raw);
+  if (parsed === undefined) throw new Error("expected the test url to parse");
+  return parsed;
+}
 
 type RunLoopOpts = Parameters<typeof runLoop>[0];
 
@@ -45,9 +56,23 @@ function makeDir(): string {
 }
 
 afterEach(() => {
+  jest.useRealTimers();
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   dirs = [];
 });
+
+function seconds(n: number): MaxDuration {
+  const parsed = parseMaxDuration(n);
+  if (typeof parsed === "object") throw new Error(parsed.error);
+  return parsed;
+}
+
+function untilAborted(signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) resolve();
+    else signal?.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
 
 function preparedStub(): PreparedRun {
   const dir = makeDir();
@@ -77,10 +102,11 @@ function preparedStub(): PreparedRun {
       credential: "key",
     },
     plan: null,
-    checkpointer: Object.assign(() => {}, {
+    checkpointer: {
+      onBeforeMutation: () => {},
       onAfterMutation: () => {},
       invalidate: () => {},
-    }),
+    },
     verifyConfig: loadVerifyConfig(dir),
     memory: loadMemory({ configDir: dir, worktree: dir }),
     agents: builtinRegistry(),
@@ -114,6 +140,7 @@ function unusedCtx(configDir: string) {
     permissionsDir: configDir,
     configDir,
     cwd: configDir,
+    env: ToolSpawnEnv.inherited,
   };
 }
 
@@ -174,6 +201,7 @@ describe("driveLoop options", () => {
     expect(capture.capture()?.workingDirectory).toBe(prepared.session.cwd);
     expect(capture.capture()?.askOutsideFs).toBe(true);
     expect(capture.capture()?.outsideConsent?.current).toBe("unasked");
+    expect(capture.capture()?.compactionHold?.current).toEqual({ status: "open" });
   });
 
   test("askOutsideFs false reaches the loop so a dummy prompt is not a live human", async () => {
@@ -328,6 +356,78 @@ describe("driveLoop options", () => {
   });
 });
 
+describe("driveLoop maxDuration", () => {
+  function drive(
+    runLoopFn: typeof runLoop,
+    driveOpts: DriveLoopOptions,
+    onEvent: (event: LoopEvent) => void = () => {},
+  ) {
+    const prepared = preparedStub();
+    return driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: runLoopFn },
+      1,
+      onEvent,
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      { bindProcessCancel: false, runArchivist: false, ...driveOpts },
+    );
+  }
+
+  test("a run still working when its limit passes ends timed-out and exits 1", async () => {
+    jest.useFakeTimers();
+    let loopSignal: AbortSignal | undefined;
+    let started: () => void = () => {};
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = drive(
+      async function* (opts) {
+        loopSignal = opts.signal;
+        started();
+        await untilAborted(opts.signal);
+        yield { type: "done", reason: stopReasonOf(opts.signal) };
+      },
+      { maxDuration: seconds(60) },
+    );
+    await running;
+    jest.advanceTimersByTime(59_999);
+    expect(loopSignal?.aborted).toBe(false);
+    jest.advanceTimersByTime(1);
+    expect(loopSignal?.aborted).toBe(true);
+
+    const result = await pending;
+    expect(result.doneReason).toBe("timed-out");
+    expect(exitCodeFromDriveResult(result)).toBe(1);
+  });
+
+  test("a run that ends before its limit disarms it", async () => {
+    jest.useFakeTimers();
+    const finishes = fakeRunLoop();
+    const result = await drive(finishes.fake, { maxDuration: seconds(60) });
+    jest.advanceTimersByTime(60_000);
+
+    expect(finishes.capture()?.signal?.aborted).toBe(false);
+    expect(result.doneReason).toBe("no-tool-call");
+  });
+
+  test("a limit that passes after the run already answered keeps its reason and exit 0", async () => {
+    jest.useFakeTimers();
+    const answered = fakeRunLoop([{ type: "done", reason: "no-tool-call" }]);
+    const result = await drive(answered.fake, { maxDuration: seconds(60) }, (event) => {
+      if (event.type === "done") jest.advanceTimersByTime(60_000);
+    });
+
+    expect(answered.capture()?.signal?.aborted).toBe(true);
+    expect(result.doneReason).toBe("no-tool-call");
+    expect(exitCodeFromDriveResult(result)).toBe(0);
+  });
+});
+
 describe("driveLoop directDispatch", () => {
   function reviewer(): AgentSpec {
     const toolNames = ["read_file", "grep"] as const;
@@ -436,6 +536,41 @@ describe("driveLoop directDispatch", () => {
       "messages-updated",
       "done",
     ]);
+  });
+
+  test("a failed child still yields tool-result, then an error, and is not a successful turn", async () => {
+    const seen: LoopEvent[] = [];
+    const { run } = runDirect([{ type: "error", error: "HTTP 429 crash" }], (event) =>
+      seen.push(event),
+    );
+    const result = await run;
+
+    expect(seen.map((event) => event.type)).toEqual([
+      "tool-call",
+      "tool-result",
+      "messages-updated",
+      "error",
+    ]);
+    expect(seen.some((event) => event.type === "done")).toBe(false);
+    const toolResult = seen.find((event) => event.type === "tool-result");
+    expect(toolResult?.type).toBe("tool-result");
+    if (toolResult?.type !== "tool-result") throw new Error("missing tool-result");
+    expect(toolResult.result).toMatchObject({
+      results: [{ status: "failed", summary: "HTTP 429 crash" }],
+    });
+    expect(result.doneReason).toBeUndefined();
+    expect(result.directSummary).toContain("HTTP 429 crash");
+    expect(exitCodeFromDriveResult(result)).toBe(1);
+  });
+
+  test("a cancelled child yields done aborted", async () => {
+    const seen: LoopEvent[] = [];
+    const { run } = runDirect([{ type: "done", reason: "aborted" }], (event) => seen.push(event));
+    const result = await run;
+
+    expect(seen.at(-1)).toEqual({ type: "done", reason: "aborted" });
+    expect(result.doneReason).toBe("aborted");
+    expect(exitCodeFromDriveResult(result)).toBe(1);
   });
 
   test("the parent model is never called: the one runLoop call is the child's", async () => {
@@ -549,13 +684,53 @@ describe("driveLoop directDispatch", () => {
     expect(appended[2].role).toBe("tool");
   });
 
+  test("a time limit mid-child ends the turn as timed-out, not aborted", async () => {
+    jest.useFakeTimers();
+    const prepared = preparedStub();
+    let started: () => void = () => {};
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      {
+        runLoop: async function* (opts) {
+          started();
+          await untilAborted(opts.signal);
+          yield { type: "done", reason: stopReasonOf(opts.signal) };
+        },
+      },
+      1,
+      () => {},
+      () => "auto",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      {
+        maxDuration: seconds(60),
+        bindProcessCancel: false,
+        directDispatch: { agent: reviewer(), goal: "grade the diff" },
+        runArchivist: false,
+      },
+    );
+    await running;
+    jest.advanceTimersByTime(60_000);
+
+    const result = await pending;
+    expect(result.doneReason).toBe("timed-out");
+    expect(exitCodeFromDriveResult(result)).toBe(1);
+  });
+
   test("a mutating agent takes the pre-dispatch snapshot, anchored where the user row lands", async () => {
     const prepared = preparedStub();
     const snapshots: { rewindTo: number }[] = [];
-    prepared.checkpointer = Object.assign(
-      (context: { rewindTo: number }) => snapshots.push(context),
-      { onAfterMutation: () => {}, invalidate: () => {} },
-    );
+    prepared.checkpointer = {
+      onBeforeMutation: (context) => snapshots.push(context),
+      onAfterMutation: () => {},
+      invalidate: () => {},
+    };
     const toolNames = ["read_file", "bash"] as const;
     await driveLoop(
       prepared,
@@ -783,7 +958,7 @@ describe("driveLoop mcp composition", () => {
         {
           spec: {
             name: "exa",
-            url: "https://mcp.exa.ai/mcp",
+            url: mcpEndpoint("https://mcp.exa.ai/mcp"),
             headers: {},
             source: "project" as const,
             filePath: "x",
@@ -907,6 +1082,37 @@ describe("driveLoop mcp composition", () => {
       { composeSubagents: false, bindProcessCancel: false },
     );
     expect(ossCapture.capture()?.system).not.toMatch(/text that looks like a call is not a call/i);
+  });
+
+  test("parent runLoop receives catalogEntry.maxOutputTokens next to contextWindow", async () => {
+    const prepared = preparedStub();
+    prepared.catalogEntry = {
+      id: "openai/gpt-oss-120b",
+      provider: "groq",
+      displayName: "GPT OSS 120B",
+      family: "gpt-oss",
+      contextWindow: 131072,
+      maxOutputTokens: 24680,
+      toolCall: true,
+      reasoning: false,
+      pricing: undefined,
+    };
+    const capture = fakeRunLoop();
+    await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: capture.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      { composeSubagents: false, bindProcessCancel: false },
+    );
+    expect(capture.capture()?.contextWindowSize).toBe(131072);
+    expect(capture.capture()?.maxOutputTokens).toBe(24680);
   });
 
   test("permission mode does not change the assembled system or messages", async () => {
@@ -1055,6 +1261,70 @@ describe("driveLoop planMode", () => {
     expect(result.doneReason).toBe("plan-submitted");
     expect(result.submittedPlan).toEqual(plan);
   });
+
+  test("a timed-out run after submit_plan does not return submittedPlan", async () => {
+    const prepared = withWriteTools();
+    const plan = { path: "/tmp/p.md", title: "T", markdown: "# T\n" };
+    const capture = fakeRunLoop([
+      { type: "tool-result", name: SUBMIT_PLAN_TOOL_NAME, result: plan },
+      { type: "done", reason: "timed-out" },
+    ]);
+    const result = await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: capture.fake },
+      1,
+      () => {},
+      () => "auto",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      {
+        composeSubagents: false,
+        runArchivist: false,
+        bindProcessCancel: false,
+        planMode: {
+          askQuestions: async () => ({ cancelled: true }),
+          configDir: prepared.session.cwd,
+        },
+      },
+    );
+    expect(result.doneReason).toBe("timed-out");
+    expect(result.submittedPlan).toBeUndefined();
+  });
+
+  test("an aborted run after submit_plan does not return submittedPlan", async () => {
+    const prepared = withWriteTools();
+    const plan = { path: "/tmp/p.md", title: "T", markdown: "# T\n" };
+    const capture = fakeRunLoop([
+      { type: "tool-result", name: SUBMIT_PLAN_TOOL_NAME, result: plan },
+      { type: "done", reason: "aborted" },
+    ]);
+    const result = await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: capture.fake },
+      1,
+      () => {},
+      () => "auto",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      {
+        composeSubagents: false,
+        runArchivist: false,
+        bindProcessCancel: false,
+        planMode: {
+          askQuestions: async () => ({ cancelled: true }),
+          configDir: prepared.session.cwd,
+        },
+      },
+    );
+    expect(result.doneReason).toBe("aborted");
+    expect(result.submittedPlan).toBeUndefined();
+  });
 });
 
 describe("driveLoop ask_user", () => {
@@ -1159,6 +1429,253 @@ describe("driveLoop ask_user", () => {
   });
 });
 
+describe("driveLoop compaction threshold", () => {
+  const original = process.env.SERI_COMPACTION_THRESHOLD;
+
+  afterEach(() => {
+    if (original === undefined) delete process.env.SERI_COMPACTION_THRESHOLD;
+    else process.env.SERI_COMPACTION_THRESHOLD = original;
+  });
+
+  async function captureThreshold(prepared: PreparedRun): Promise<number | undefined> {
+    const capture = fakeRunLoop();
+    await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: capture.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      { composeSubagents: false, runArchivist: false, bindProcessCancel: false },
+    );
+    return capture.capture()?.compactionThreshold;
+  }
+
+  test("unset and invalid keep 0.5; a fraction in (0, 1] is passed through", async () => {
+    delete process.env.SERI_COMPACTION_THRESHOLD;
+    expect(await captureThreshold(preparedStub())).toBe(0.5);
+
+    process.env.SERI_COMPACTION_THRESHOLD = "0";
+    expect(await captureThreshold(preparedStub())).toBe(0.5);
+
+    process.env.SERI_COMPACTION_THRESHOLD = "1.5";
+    expect(await captureThreshold(preparedStub())).toBe(0.5);
+
+    process.env.SERI_COMPACTION_THRESHOLD = "nope";
+    expect(await captureThreshold(preparedStub())).toBe(0.5);
+
+    process.env.SERI_COMPACTION_THRESHOLD = "0.8";
+    expect(await captureThreshold(preparedStub())).toBe(0.8);
+
+    process.env.SERI_COMPACTION_THRESHOLD = "1";
+    expect(await captureThreshold(preparedStub())).toBe(1);
+  });
+
+  test("config.json is used when env is unset, and env wins when both are set", async () => {
+    delete process.env.SERI_COMPACTION_THRESHOLD;
+    const fromFile = preparedStub();
+    setConfigValue("SERI_COMPACTION_THRESHOLD", "0.25", fromFile.session.cwd);
+    expect(await captureThreshold(fromFile)).toBe(0.25);
+
+    const shadowed = preparedStub();
+    setConfigValue("SERI_COMPACTION_THRESHOLD", "0.25", shadowed.session.cwd);
+    process.env.SERI_COMPACTION_THRESHOLD = "0.9";
+    expect(await captureThreshold(shadowed)).toBe(0.9);
+  });
+});
+
+function writeProjectSkill(
+  worktree: string,
+  name: string,
+  description: string,
+  body: string,
+): string {
+  const dir = join(worktree, ".seri", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "SKILL.md");
+  writeFileSync(
+    path,
+    `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`,
+  );
+  return path;
+}
+
+async function runSkillTool(
+  tools: RunLoopOpts["tools"] | undefined,
+  name: string,
+  argumentText?: string,
+): Promise<unknown> {
+  const definition = tools?.[SKILL_TOOL_NAME] as
+    | { execute: (args: unknown, options: unknown) => Promise<unknown> }
+    | undefined;
+  if (definition === undefined) throw new Error("skill tool was not composed");
+  return definition.execute(
+    { name, ...(argumentText === undefined ? {} : { arguments: argumentText }) },
+    { toolCallId: "t", messages: [] },
+  );
+}
+
+describe("driveLoop skill rescan", () => {
+  test("a SKILL.md written after prepare is on the tool and in the prompt on the next driveLoop", async () => {
+    const prepared = preparedStub();
+    const first = fakeRunLoop();
+    await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: first.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      { composeSubagents: false, runArchivist: false, bindProcessCancel: false },
+    );
+    expect(SKILL_TOOL_NAME in (first.capture()?.tools ?? {})).toBe(false);
+    expect(first.capture()?.system).not.toContain("# Skills");
+
+    writeProjectSkill(prepared.worktree, "hot", "Loads a new procedure.", "HOT-BODY-v1 $ARGUMENTS");
+
+    const second = fakeRunLoop();
+    await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: second.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      { composeSubagents: false, runArchivist: false, bindProcessCancel: false },
+    );
+    expect(SKILL_TOOL_NAME in (second.capture()?.tools ?? {})).toBe(true);
+    expect(second.capture()?.system).toContain("# Skills");
+    expect(second.capture()?.system).toContain("hot: Loads a new procedure.");
+    expect(String(await runSkillTool(second.capture()?.tools, "hot", "the diff"))).toContain(
+      "HOT-BODY-v1 the diff",
+    );
+  });
+
+  test("an edit to a loaded skill body is returned on the next driveLoop", async () => {
+    const prepared = preparedStub();
+    const path = writeProjectSkill(
+      prepared.worktree,
+      "hot",
+      "Loads a new procedure.",
+      "HOT-BODY-v1",
+    );
+    prepared.skills = loadSkillRegistry({
+      worktree: prepared.worktree,
+      configDir: prepared.session.cwd,
+      onWarning: () => {},
+    });
+
+    const first = fakeRunLoop();
+    await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: first.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      { composeSubagents: false, runArchivist: false, bindProcessCancel: false },
+    );
+    expect(String(await runSkillTool(first.capture()?.tools, "hot"))).toContain("HOT-BODY-v1");
+    expect(prepared.session.systemPrompt).toContain("hot: Loads a new procedure.");
+    const listingPrompt = prepared.session.systemPrompt;
+
+    writeFileSync(
+      path,
+      '---\nname: hot\ndescription: "Loads a new procedure."\n---\n\nHOT-BODY-v2\n',
+    );
+
+    const second = fakeRunLoop();
+    await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: second.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      { composeSubagents: false, runArchivist: false, bindProcessCancel: false },
+    );
+    expect(String(await runSkillTool(second.capture()?.tools, "hot"))).toContain("HOT-BODY-v2");
+    expect(prepared.session.systemPrompt).toBe(listingPrompt);
+    expect(second.capture()?.system).toBe(first.capture()?.system);
+  });
+
+  test("driveLoop heals a session object whose prompt lagged a prior map refresh", async () => {
+    const prepared = preparedStub();
+    writeProjectSkill(prepared.worktree, "hot", "Loads a new procedure.", "HOT-BODY-v1");
+    prepared.skills = loadSkillRegistry({
+      worktree: prepared.worktree,
+      configDir: prepared.session.cwd,
+      onWarning: () => {},
+    });
+    const liveSession = { ...prepared.session, systemPrompt: "sys" };
+    const turnPrepared = { ...prepared, session: liveSession };
+    const capture = fakeRunLoop();
+    await driveLoop(
+      turnPrepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: capture.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(liveSession),
+      undefined,
+      { composeSubagents: false, runArchivist: false, bindProcessCancel: false },
+    );
+    expect(SKILL_TOOL_NAME in (capture.capture()?.tools ?? {})).toBe(true);
+    expect(capture.capture()?.system).toContain("hot: Loads a new procedure.");
+    expect(liveSession.systemPrompt).toContain("hot: Loads a new procedure.");
+    expect(prepared.session.systemPrompt).toBe("sys");
+  });
+
+  test("refreshSkills false leaves a new on-disk skill out of the tool list", async () => {
+    const prepared = preparedStub();
+    writeProjectSkill(prepared.worktree, "hot", "Loads a new procedure.", "HOT-BODY-v1");
+    const capture = fakeRunLoop();
+    await driveLoop(
+      prepared,
+      unusedCtx(prepared.session.cwd),
+      { runLoop: capture.fake },
+      1,
+      () => {},
+      () => "read-only",
+      () => {},
+      async () => "no",
+      createArchivistState(prepared.session),
+      undefined,
+      {
+        composeSubagents: false,
+        runArchivist: false,
+        bindProcessCancel: false,
+        refreshSkills: false,
+      },
+    );
+    expect(SKILL_TOOL_NAME in (capture.capture()?.tools ?? {})).toBe(false);
+    expect(capture.capture()?.system).not.toContain("# Skills");
+  });
+});
+
 describe("exitCodeFromDriveResult", () => {
   const base = {
     cancelledBy: undefined,
@@ -1172,6 +1689,21 @@ describe("exitCodeFromDriveResult", () => {
 
   test("plan-submitted is success", () => {
     expect(exitCodeFromDriveResult({ ...base, doneReason: "plan-submitted" })).toBe(0);
+  });
+
+  test("destructive-denied is failure", () => {
+    expect(exitCodeFromDriveResult({ ...base, doneReason: "destructive-denied" })).toBe(1);
+  });
+
+  test("model-refusal is failure, and refusedWithoutRunning does not change it", () => {
+    expect(exitCodeFromDriveResult({ ...base, doneReason: "model-refusal" })).toBe(1);
+    expect(
+      exitCodeFromDriveResult({
+        ...base,
+        doneReason: "model-refusal",
+        refusedWithoutRunning: true,
+      }),
+    ).toBe(1);
   });
 
   test("no-tool-call is success unless every write was declined", () => {

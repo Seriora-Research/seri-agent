@@ -1,30 +1,31 @@
-import { isQuotaExhaustedNotice } from "@seri/plans";
 import type { ModelProvider } from "@seri/model-catalog";
+import { isQuotaExhaustedNotice } from "@seri/plans";
+import type { LanguageModelUsage, ModelMessage } from "ai";
+import type { AskPrompt } from "../../ask-user/types";
+import { messageTrimLine, toolAllowedLine } from "../../cli/output";
+import { fileChangeFromTool, fileChangePlainText, sameHunk } from "../../fileChange";
+import type { LoopEvent } from "../../loop/loop";
+import { isStopReason } from "../../loop/timeLimit";
+import type { McpPanelRow } from "../../mcp/commands";
+import type { MemoryPanelRow } from "../../memory/commands";
 import {
   PLAN_OVERLAY_OFF,
   type PlanOverlay,
   type PlanQuestion,
   type SubmittedPlan,
 } from "../../plan/mode";
-import type { AskPrompt } from "../../ask-user/types";
-import type { LanguageModelUsage, ModelMessage } from "ai";
-import { toolAllowedLine } from "../../cli/output";
-import type { LoopEvent } from "../../loop/loop";
-import type { McpPanelRow } from "../../mcp/commands";
-import type { MemoryPanelRow } from "../../memory/commands";
 import type { ResolvedRoute } from "../../provider/routing";
 import type { SessionState } from "../../session/session";
+import type { ChildEventPayload } from "../../subagents/dispatch";
 import {
   parseTodoList,
   TODO_TOOL_NAME,
-  todoListFromMessages,
   type TodoList,
+  todoListFromMessages,
 } from "../../todo/list";
 import type { UsageReport } from "../../usage/report";
 import type { ChromeTabId } from "../chrome/tabs";
-import type { ChildEventPayload } from "../../subagents/dispatch";
-import { ERROR_MARK } from "../theme/theme";
-import { fileChangeFromTool, fileChangePlainText, sameHunk } from "../../fileChange";
+import { ERROR_MARK, WARNING_MARK } from "../theme/theme";
 import {
   estimateTokens,
   formatDoneLine,
@@ -34,6 +35,7 @@ import {
   type TranscriptEntry,
   type TranscriptRole,
 } from "../util/format";
+import { capLiveTranscript } from "../util/liveTranscript";
 import type { ConfigRow, ModelPickerEntry, PermissionRow, SetupProviderRow } from "./commands";
 import { firstSetupActionIndex } from "./commands";
 import {
@@ -411,13 +413,19 @@ function applyChildLoopEvent(child: ChildView, event: ChildEventPayload["event"]
     case "done":
       return {
         ...flushChildStreaming(child),
-        status: event.reason === "aborted" ? "aborted" : "done",
+        status: isStopReason(event.reason)
+          ? "aborted"
+          : event.reason === "model-refusal"
+            ? "error"
+            : "done",
       };
     case "usage":
     case "compacted":
     case "messages-updated":
     case "retry":
     case "tool-allowed":
+    case "compaction-held":
+    case "message-trimmed":
       return child;
     default: {
       const _exhaustive: never = event;
@@ -457,6 +465,27 @@ function applyChildEvent(
 }
 
 export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
+  return boundLiveTranscripts(reduceTui(state, action));
+}
+
+function boundLiveTranscripts(state: TuiState): TuiState {
+  const transcript = capLiveTranscript(state.transcript);
+  let subagentsChanged = false;
+  const subagents = state.subagents.map((child) => {
+    const next = capLiveTranscript(child.transcript);
+    if (next === child.transcript) return child;
+    subagentsChanged = true;
+    return { ...child, transcript: next };
+  });
+  if (transcript === state.transcript && !subagentsChanged) return state;
+  return {
+    ...state,
+    ...(transcript === state.transcript ? {} : { transcript }),
+    ...(subagentsChanged ? { subagents } : {}),
+  };
+}
+
+function reduceTui(state: TuiState, action: TuiAction): TuiState {
   switch (action.type) {
     case "session-updated":
       return {
@@ -1013,6 +1042,16 @@ function applyLoopEvent(state: TuiState, event: LoopEvent): TuiState {
           tokens: reconcileUsage(state.turn.tokens, event.usage),
         },
       };
+    case "compaction-held":
+      return {
+        ...pushLine(state, `${WARNING_MARK}${event.message}`),
+        status: "",
+      };
+    case "message-trimmed":
+      return {
+        ...pushLine(state, `${WARNING_MARK}${messageTrimLine(event.trims)}`),
+        status: "",
+      };
     case "retry":
       return pushLine(state, `↻ rate-limited or unavailable; retrying (attempt ${event.attempt})`);
     case "usage":
@@ -1025,14 +1064,23 @@ function applyLoopEvent(state: TuiState, event: LoopEvent): TuiState {
     case "messages-updated":
       return {
         ...state,
-        session: { ...state.session, messages: event.messages },
+        session: {
+          ...state.session,
+          messages: event.messages,
+          ...(event.compact !== undefined ? { compact: event.compact } : {}),
+        },
         checklist: todoListFromMessages(event.messages),
       };
     case "done": {
       const settled = settleReasoning(state, Date.now());
+      const flushed = flushToolActivity(settled);
+      const withSentence =
+        event.reason === "model-refusal" && event.text.length > 0
+          ? pushLine(flushed, event.text)
+          : flushed;
       return {
         ...pushLine(
-          flushToolActivity(settled),
+          withSentence,
           formatDoneLine(event.reason, settled.turn?.tokens),
           "system",
           true,

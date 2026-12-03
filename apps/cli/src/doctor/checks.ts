@@ -3,18 +3,37 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DaemonClient } from "@seri/daemon-client";
 import { hostedPlanUsable } from "../auth/seriIgnore";
+import {
+  isBunCompileStubUuid,
+  isContentDerivedMachOUuid,
+  readMachOUuidFromFile,
+} from "../build/machoUuid";
 import { isGitAvailable } from "../checkpoint/shadowGit";
 import { inspectConfig, loadSandboxConfig } from "../config/config";
-import { DATABASE_FILENAME, getConfigDir, currentProfile, resolveUserHome } from "../config/paths";
+import {
+  currentProfile,
+  DATABASE_FILENAME,
+  getConfigDir,
+  getDaemonLockPath,
+  resolveUserHome,
+} from "../config/paths";
 import { readDaemonDescriptorFile } from "../daemon/descriptor";
 import { looksLikeSeriBinary } from "../installIdentity";
+import { loadMcpRegistry, pendingMcpNames } from "../mcp/registry";
+import {
+  listMemoryFilePaths,
+  MemoryLockBusy,
+  type MemorySecretScan,
+  scanMemorySecrets,
+} from "../memory/store";
 import { loadDenials, loadGrants } from "../permissions/store";
 import { allProviderKeyStates } from "../provider/keys";
 import { subscribedProviders } from "../provider/subscriptions";
 import { probeConfinement } from "../sandbox/confine";
 import { type IoUringProbe, ioUringDoctorCheck, probeIoUringSetup } from "../sandbox/ioUring";
 import { formatSandboxDoctorDetail, idleSandboxTier, resolveShellLaunch } from "../sandbox/policy";
-import { SessionDatabase } from "../session/database";
+import { type SecretScan, SessionDatabase } from "../session/database";
+import { formatSecretTally, mergeTally } from "../session/redact";
 import { isBashAvailable } from "../tools/bash";
 import type { grep as GrepFn } from "../tools/grep";
 import { probeRipgrep } from "../tools/selftest";
@@ -31,23 +50,28 @@ export type DoctorDeps = {
   cwd: string;
   configDir?: string;
   probeIoUring?: () => IoUringProbe;
+  scrub?: boolean;
 };
 
 export async function runDoctorChecks(deps: DoctorDeps): Promise<CheckResult[]> {
   const configDir = deps.configDir ?? getConfigDir();
+  const machoUuid = machOUuidCheck(deps);
   return [
     binaryCheck(deps),
+    ...(machoUuid !== undefined ? [machoUuid] : []),
     await ripgrepCheck(deps),
     profileCheck(configDir),
     homeCheck(deps),
     configCheck(configDir),
     credentialsCheck(configDir),
     permissionsCheck(configDir, deps.cwd),
+    mcpCheck(configDir, deps.cwd),
     catalogCheck(deps.env),
     gitCheck(),
     bashCheck(),
     sandboxCheck(configDir, deps.cwd, deps.platform),
     sessionStoreCheck(configDir),
+    secretsCheck(configDir, deps.scrub === true),
     await daemonCheck(configDir, deps.fetch),
     ioUringDoctorCheck((deps.probeIoUring ?? probeIoUringSetup)(), deps.platform),
   ];
@@ -62,6 +86,40 @@ function binaryCheck(deps: DoctorDeps): CheckResult {
     status: "ok",
     detail: `seri ${id.version}${commit} ${deps.platform} ${deps.arch} ${kind} ${deps.execPath}`,
   };
+}
+
+function machOUuidCheck(deps: DoctorDeps): CheckResult | undefined {
+  if (deps.platform !== "darwin") return undefined;
+  if (!looksLikeSeriBinary(deps.execPath)) return undefined;
+  try {
+    const found = readMachOUuidFromFile(deps.execPath);
+    if (found === undefined) {
+      return {
+        name: "macho_uuid",
+        status: "fail",
+        detail: `${deps.execPath} is not a thin 64-bit Mach-O with LC_UUID`,
+        fix: "rebuild with bun run build; compile.ts refuses darwin output that has no LC_UUID",
+      };
+    }
+    if (isBunCompileStubUuid(found.uuid) || !isContentDerivedMachOUuid(found.uuid)) {
+      return {
+        name: "macho_uuid",
+        status: "fail",
+        detail: isBunCompileStubUuid(found.uuid)
+          ? `${found.uuid} is shared by bun-compiled binaries`
+          : `${found.uuid} is not a content-derived UUID`,
+        fix: "rebuild with bun run build so compile.ts stamps a content-derived UUID",
+      };
+    }
+    return { name: "macho_uuid", status: "ok", detail: found.uuid };
+  } catch (error) {
+    return {
+      name: "macho_uuid",
+      status: "fail",
+      detail: error instanceof Error ? error.message : String(error),
+      fix: "rebuild the seri binary",
+    };
+  }
 }
 
 async function ripgrepCheck(deps: DoctorDeps): Promise<CheckResult> {
@@ -186,6 +244,31 @@ function permissionsCheck(configDir: string, cwd: string): CheckResult {
   return { name: "permissions", status: "ok", detail: `${n} grants` };
 }
 
+function mcpCheck(configDir: string, cwd: string): CheckResult {
+  const registry = loadMcpRegistry({
+    worktree: cwd,
+    configDir,
+    onWarning: () => {},
+  });
+  if (registry.size === 0) {
+    return { name: "mcp", status: "info", detail: "no servers configured" };
+  }
+  const pending = pendingMcpNames(registry);
+  if (pending.length === 0) {
+    return {
+      name: "mcp",
+      status: "ok",
+      detail: `${registry.size} trusted`,
+    };
+  }
+  return {
+    name: "mcp",
+    status: "warn",
+    detail: `pending review: ${pending.join(", ")}`,
+    fix: "open /mcp to preview and trust each server",
+  };
+}
+
 function catalogCheck(env: NodeJS.ProcessEnv): CheckResult {
   if (env.SERI_DISABLE_MODELS_FETCH) {
     return {
@@ -243,6 +326,90 @@ function sessionStoreCheck(configDir: string): CheckResult {
   } finally {
     database?.close();
   }
+}
+
+function secretsCheck(configDir: string, scrub: boolean): CheckResult {
+  const path = join(configDir, DATABASE_FILENAME);
+  const dbExists = existsSync(path);
+  const memoryPaths = listMemoryFilePaths(configDir);
+  if (scrub && existsSync(getDaemonLockPath(configDir)) && (dbExists || memoryPaths.length > 0)) {
+    return {
+      name: "secrets",
+      status: "fail",
+      detail: "daemon lock is held",
+      fix: "stop seri serve, then run seri doctor --scrub",
+    };
+  }
+  if (!dbExists && memoryPaths.length === 0) {
+    return { name: "secrets", status: "info", detail: "seri.db is absent" };
+  }
+
+  let dbScan: SecretScan = { records: 0, replacements: 0, unreadable: 0, byKind: {} };
+  let dbError: string | undefined;
+  if (dbExists) {
+    let database: SessionDatabase | undefined;
+    try {
+      database = new SessionDatabase(configDir);
+      dbScan = scrub ? database.scrubSecrets() : database.scanSecrets();
+    } catch (error) {
+      dbError = error instanceof Error ? error.message : String(error);
+    } finally {
+      database?.close();
+    }
+  }
+
+  let memScan: MemorySecretScan;
+  try {
+    memScan = scanMemorySecrets(configDir, scrub);
+  } catch (error) {
+    if (!(error instanceof MemoryLockBusy)) throw error;
+    return {
+      name: "secrets",
+      status: "fail",
+      detail: `memory is being written by another seri process${error.pid === undefined ? "" : ` (pid ${error.pid})`}`,
+      fix: "retry seri doctor --scrub",
+    };
+  }
+  const scan = {
+    records: dbScan.records + memScan.records,
+    replacements: dbScan.replacements + memScan.replacements,
+    unreadable: dbScan.unreadable + memScan.unreadable,
+    byKind: mergeTally(dbScan.byKind, memScan.byKind),
+  };
+  const unread = scan.unreadable === 0 ? "" : ` (${scan.unreadable} unreadable records skipped)`;
+
+  if (scan.replacements === 0) {
+    if (dbError !== undefined) {
+      return {
+        name: "secrets",
+        status: "fail",
+        detail: dbError,
+        fix: "move seri.db aside if it is corrupt",
+      };
+    }
+    return {
+      name: "secrets",
+      status: scan.unreadable === 0 ? "ok" : "warn",
+      detail: `0 residual matches${unread}`,
+    };
+  }
+
+  const kinds = formatSecretTally(scan.byKind);
+  const summary = `${scan.replacements} values in ${scan.records} records${kinds === "" ? "" : ` (${kinds})`}${unread}`;
+  if (scrub) {
+    return {
+      name: "secrets",
+      status: scan.unreadable === 0 && dbError === undefined ? "ok" : "warn",
+      detail: `replaced ${summary}`,
+      ...(dbError === undefined ? {} : { fix: "move seri.db aside if it is corrupt" }),
+    };
+  }
+  return {
+    name: "secrets",
+    status: "warn",
+    detail: `${summary} need redaction`,
+    fix: "run seri doctor --scrub",
+  };
 }
 
 async function daemonCheck(configDir: string, fetchFn: typeof fetch): Promise<CheckResult> {

@@ -2,14 +2,19 @@ import { randomUUID } from "node:crypto";
 import {
   type ApprovalAnswer,
   type DaemonEvent,
+  isDaemonEnvelope,
   isLoopDaemonEvent,
+  isTerminalDaemonEvent,
   type PublicLoopEvent,
 } from "@seri/daemon-client";
 import type { PermissionMode } from "../gate/gate";
 import type { LoopEvent } from "../loop/loop";
+import type { MaxDuration } from "../loop/timeLimit";
 import type { PromptChannel } from "../permissions/promptChannel";
+import { hydrateBinaryArtifacts } from "../session/artifacts";
 import type { SessionDatabase } from "../session/database";
 import type { SessionState } from "../session/session";
+import type { ToolSpawnEnv } from "../tools/toolSpawnEnv";
 
 type DenialReason<E extends { type: string }> = Extract<
   E,
@@ -26,9 +31,12 @@ export type ExecuteTurnInput = {
   sessionId: string;
   task: string;
   cwd: string;
+  env: ToolSpawnEnv;
+  permissionsDir?: string;
   permissionMode: PermissionMode;
   promptChannel?: PromptChannel;
   signal: AbortSignal;
+  maxDuration?: MaxDuration;
   emitLoop: (event: { type: string } & Record<string, unknown>) => void;
   requestApproval: (requestId: string, toolName: string, args: unknown) => Promise<ApprovalAnswer>;
 };
@@ -82,6 +90,7 @@ export class DaemonSessionManager {
   ) {
     this.idleMs = opts.idleMs ?? DEFAULT_IDLE_MS;
     this.onIdleFlush = opts.onIdleFlush;
+    this.interruptAbandonedTurns();
   }
 
   getTurn(turnId: string): TurnHandle | undefined {
@@ -94,6 +103,9 @@ export class DaemonSessionManager {
     cwd?: string;
     permissionMode?: PermissionMode;
     promptChannel?: PromptChannel;
+    env: ToolSpawnEnv;
+    permissionsDir?: string;
+    maxDuration?: MaxDuration;
   }): Promise<{ turnId: string; sessionId: string; subscribe: (send: Subscriber) => () => void }> {
     const session = this.resolveSession(request);
     const turnId = randomUUID();
@@ -127,6 +139,9 @@ export class DaemonSessionManager {
           request.task,
           request.permissionMode,
           request.promptChannel,
+          request.env,
+          request.permissionsDir,
+          request.maxDuration,
         );
       })
       .catch(() => {});
@@ -196,6 +211,33 @@ export class DaemonSessionManager {
     return Promise.all([...this.sessions.values()].map((session) => session.tail)).then(() => {});
   }
 
+  private interruptAbandonedTurns(): void {
+    const running = this.database.listRunningTurns();
+    if (running.length === 0) return;
+    const finishedAt = new Date().toISOString();
+    for (const turn of running) {
+      const last = this.database.lastPersistedDaemonEvent(turn.id);
+      if (isDaemonEnvelope(last) && isTerminalDaemonEvent(last.event)) {
+        this.database.finishTurn(
+          turn.id,
+          finishedAt,
+          last.event.type === "turn-interrupted" ? "interrupted" : "complete",
+        );
+        continue;
+      }
+      const seq =
+        Math.max(this.database.turnLastSeq(turn.id), this.database.maxDaemonEventSeq(turn.id)) + 1;
+      const envelope: DaemonEvent = {
+        v: 1,
+        sessionId: turn.sessionId,
+        turnId: turn.id,
+        seq,
+        event: { type: "turn-interrupted" },
+      };
+      this.database.interruptTurn(turn.id, finishedAt, seq, envelope);
+    }
+  }
+
   private sessionHandle(sessionId: string): SessionHandle {
     const existing = this.sessions.get(sessionId);
     if (existing !== undefined) return existing;
@@ -212,7 +254,10 @@ export class DaemonSessionManager {
     if (request.sessionId !== undefined) {
       const loaded = this.database.loadSession(request.sessionId);
       if (loaded === undefined) throw new SessionNotFoundError(request.sessionId);
-      return loaded;
+      return {
+        ...loaded,
+        messages: hydrateBinaryArtifacts(loaded.messages, this.database.configDir, loaded.id),
+      };
     }
     const session: SessionState = {
       id: randomUUID(),
@@ -232,6 +277,9 @@ export class DaemonSessionManager {
     task: string,
     permissionMode: PermissionMode | undefined,
     promptChannel: PromptChannel | undefined,
+    env: ToolSpawnEnv,
+    permissionsDir: string | undefined,
+    maxDuration: MaxDuration | undefined,
   ): Promise<void> {
     const emit = (event: DaemonEvent["event"]) => {
       handle.seq += 1;
@@ -247,6 +295,7 @@ export class DaemonSessionManager {
         !isLoopDaemonEvent(event) ||
         (event.value.type !== "text-delta" && event.value.type !== "reasoning-delta");
       if (persist) this.database.appendDaemonEvent(turnId, handle.seq, envelope);
+      else this.database.setTurnLastSeq(turnId, handle.seq);
       for (const subscriber of handle.subscribers) subscriber(envelope);
     };
 
@@ -256,9 +305,12 @@ export class DaemonSessionManager {
         sessionId: session.id,
         task,
         cwd: session.cwd,
+        env,
+        permissionsDir,
         permissionMode: permissionMode ?? session.permissionMode,
         promptChannel,
         signal: handle.abort.signal,
+        maxDuration,
         emitLoop: (value) => {
           if (value.type === "messages-updated") return;
           emit({ type: "loop", value: value as PublicLoopEvent });

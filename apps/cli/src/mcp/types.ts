@@ -1,11 +1,12 @@
 // Type-only imports only: a runtime import here would cycle with permissions/store.ts → config/paths.ts.
 import type { ExtensionSource } from "../extensions/discovery";
+import type { McpEndpoint } from "./endpoint";
 
 export const MCP_TOOL_PREFIX = "mcp_";
 
 export type McpServerSpec = {
   readonly name: string;
-  readonly url: string;
+  readonly url: McpEndpoint;
   readonly headers: Readonly<Record<string, string>>;
   readonly source: ExtensionSource;
   readonly filePath: string;
@@ -22,6 +23,10 @@ export type McpToolInfo = {
 
 export type McpCatalog = {
   readonly server: string;
+  // sha256 of url+headers at the moment of /mcp trust. Missing on caches written before
+  // identity existed; loadMcpRegistry treats those as unmatched rather than inheriting
+  // a name-only grant across a later URL change.
+  readonly identity?: string;
   readonly fetchedAt: string;
   readonly tools: readonly McpToolInfo[];
 };
